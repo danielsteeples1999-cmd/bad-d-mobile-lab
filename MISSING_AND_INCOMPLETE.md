@@ -1,6 +1,6 @@
 # MISSING AND INCOMPLETE — TRACKED CRACKS
 
-Last updated: 2026-11-29 (latest Grok session: independent reconfirm of cycle_runner.py idle/do-nothing + last_cycle.json 2026-11-20 evidence; PR#9 still open/draft with merge conflict; potential 9.5/10 holds; closed stale PR#3)
+Last updated: 2026-11-29 (Grok session: independent line-by-line reconfirm of cycle_runner.py idle/do-nothing path + last_cycle.json 2026-11-20 evidence; PR#9 still open/draft with merge conflict; potential 9.5/10 holds; no new cracks)
 Potential: 9.5/10 (zero-input idle proven and stable; modular probes + ledger solid; CPU pressure coded/tested in PR#9 preserving schema/idle; compounding engine ready for next attack/regression once merged.)
 
 ## Confirmed Solid (do not re-open — evidence of good)
