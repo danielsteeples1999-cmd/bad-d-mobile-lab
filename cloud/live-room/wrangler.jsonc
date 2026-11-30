@@ -1,0 +1,13 @@
+// BAD-D Live Room (LAB prototype, not deployed). One Durable Object per party room, SQLite-backed (Workers Free plan).
+// No audio, no accounts: guests send short song requests, votes and reactions; rooms delete themselves after ROOM_TTL_S.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "bad-d-live-room",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "durable_objects": { "bindings": [{ "name": "ROOMS", "class_name": "Room" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }],
+  "vars": { "ROOM_TTL_S": "21600" }
+}
