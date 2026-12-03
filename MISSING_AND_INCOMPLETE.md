@@ -1,6 +1,6 @@
 # MISSING AND INCOMPLETE — TRACKED CRACKS
 
-Last updated: 2026-12-02 (Grok independent full review of every line in engine/cycle_runner.py + PR#9 status; potential 9.5/10 holds; no new cracks; automation idle confirmation solid)
+Last updated: 2026-12-03 (Grok cross-lab compile of mobile cycle_runner + AUDIO-FORGE coordinator; potential 9.5/10 holds on idle; PR#9 still draft/open needing rebase; no new cracks)
 Potential: 9.5/10 (zero-input idle proven and stable; modular probes + ledger solid; CPU pressure coded/tested in PR#9 preserving schema/idle; compounding engine ready for next attack/regression once merged.)
 
 ## Confirmed Solid (do not re-open — evidence of good)
@@ -23,12 +23,14 @@ Potential: 9.5/10 (zero-input idle proven and stable; modular probes + ledger so
 3. ENGINE-REGRESS-001 — simple baseline vs candidate comparator (not started; documented in queue; needed to detect worse behavior).
 4. Open issues #5 (worker probe), #6 (mobile next version) — scaffolds exist but implementation deferred (private source required for #6).
 5. Re-enable or document disabled workflows (governor + worker) for daily automation confirmation.
+6. Cross-lab: AUDIO-FORGE coordinator evidence-gate + silence-on-healthy (low-invest high-leverage for automation confirmation).
 
 ## Longer / Deferred / Blocked
 - ENGINE-MEMORY-001 fuller searchable records (query helper exists; expand only when needed).
 - ENGINE-PRIORITY-001 evidence-driven queue automation.
 - P1 mobile/startup/RAM probes (require private source or device evidence; issue #6 / PR#7 scaffolds).
 - Older open PRs #1 (listener ear), #2 (Intelligence Grid research + experiments — substantial but unmerged), #7 (mobile packet) — review for merge, close, or extract useful parts if stale. PR#3 superseded.
+- AUDIO-FORGE open PRs #2 (docs), #4 (evidence contract), #5/#7 (jobs) — advance or close.
 
 ## Rules for this list
 - Only items with evidence of incompleteness or explicit request that fell through over long dates.
@@ -36,7 +38,10 @@ Potential: 9.5/10 (zero-input idle proven and stable; modular probes + ledger so
 - Idle confirmation must stay zero-input after first run — no human weirdness prevails.
 - Do not over-invest; work across the board on small jobs to fast-track compounding success.
 
-Progress = measurable reduction in uncertainty + reusable capability. Large docs or unmerged PRs are not progress. Recent growth: cycle runner matured with probes + idle confirmation (mid-Nov evidence); CPU pressure now coded cleanly, tested, and ready in PR#9 (pending clean merge after conflict resolve); hygiene cracks largely addressed. Daily compile continues to surface cracks without over-investment. Next cycle: resolve PR#9 conflict then merge (and close #8) then one more small crack (interruption stub or regress or workflow enable).
+Progress = measurable reduction in uncertainty + reusable capability. Large docs or unmerged PRs are not progress. Recent growth: cycle runner matured with probes + idle confirmation (mid-Nov evidence); CPU pressure now coded cleanly, tested, and ready in PR#9 (pending clean merge after conflict resolve); hygiene cracks largely addressed. Daily compile continues to surface cracks without over-investment. Next cycle: resolve PR#9 conflict then merge (and close #8) then one more small crack (interruption stub or regress or workflow enable or AUDIO-FORGE evidence gate).
+
+## Daily Update — 2026-12-03 (Grok cross-lab compile)
+Cross-lab review of bad-d-mobile-lab engine/cycle_runner.py (idle path still zero-input proven, last_cycle.json 2026-11-20 valid) + PR#9 status (still draft/open, clean cpu_pressure_probe implementation preserving schema/idle, needs manual rebase) + BAD-D-AUDIO-FORGE coordinator (high potential 8/10, missing evidence URL/SHA gate and silence-on-healthy). No new cracks in mobile code. Automation confirmation holds: after first set, human does nothing and idle copies probes. Potential 9.5/10 holds. Pros/cons unchanged on mobile; AUDIO-FORGE coordinator can be hardened cheaply for better self-confirmation. Contribution: refreshed list + cross-lab daily compile + Notion tracker update. Highest next: clean rebase+merge of PR#9 (close #8), then one small crack (interruption stub, workflow re-enable, or coordinator evidence gate). Everyday growth via reliability. Small features tracked; close one per cycle to fast-track.
 
 ## Daily Update — 2026-12-02 (Grok independent re-review)
 Full line-by-line re-read of engine/cycle_runner.py (all functions: get_resource_probe, multi_run_timing, file_hash, append_to_ledger, run_cycle, main idle path) + PR#9 (still draft/open, conflict on update-branch attempt, implementation remains clean and schema/idle preserving: cpu_pressure_probe 2s busy-wait, wall/CPU via getrusage, iterations; **unpack; tests confirm zero-input) + last_cycle.json evidence (2026-11-20 still valid). Automation confirmation holds: after first set, human does nothing and idle copies probes with zero further input. Potential 9.5/10 holds. Pros unchanged: modular, evidence-first, zero-input reliability, ledger hygiene, hard boundary, low context, compounding. Cons unchanged: PR#9 blocked on manual rebase; attack stubs + regress incomplete; older PRs/issues deferred; workflows disabled. No new cracks. Contribution: refreshed list + daily compile. Highest next: clean rebase+merge of PR#9 (close #8), then one small crack. Everyday growth via reliability. Small features tracked; close one per cycle to fast-track.
