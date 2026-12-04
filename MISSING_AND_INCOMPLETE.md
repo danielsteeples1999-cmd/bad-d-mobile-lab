@@ -1,6 +1,6 @@
 # MISSING AND INCOMPLETE — TRACKED CRACKS
 
-Last updated: 2026-12-04 22:15 AEST (Grok independent reconfirm of mobile cycle_runner idle + PR#9; potential 9.5/10 holds; no new cracks)
+Last updated: 2026-12-05 10:16 AEST (Grok independent reconfirm of mobile cycle_runner idle + PR#9; potential 9.5/10 holds; no new cracks)
 Potential: 9.5/10 (zero-input idle proven and stable; modular probes + ledger solid; CPU pressure coded/tested in PR#9 preserving schema/idle; compounding engine ready for next attack/regression once merged.)
 
 ## Confirmed Solid (do not re-open — evidence of good)
@@ -39,6 +39,9 @@ Potential: 9.5/10 (zero-input idle proven and stable; modular probes + ledger so
 - Do not over-invest; work across the board on small jobs to fast-track compounding success.
 
 Progress = measurable reduction in uncertainty + reusable capability. Large docs or unmerged PRs are not progress. Recent growth: cycle runner matured with probes + idle confirmation (mid-Nov evidence); CPU pressure now coded cleanly, tested, and ready in PR#9 (pending clean merge after conflict resolve); hygiene cracks largely addressed. Daily compile continues to surface cracks without over-investment. Next cycle: resolve PR#9 conflict then merge (and close #8) then one more small crack (interruption stub or regress or workflow enable or AUDIO-FORGE evidence gate).
+
+## Daily Update — 2026-12-05 10:16 AEST (Grok independent reconfirm)
+Independent full line-by-line re-read of engine/cycle_runner.py (idle path still zero-input proven, last_cycle.json 2026-11-20 valid) + PR#9 status (still draft/open, clean cpu_pressure_probe implementation preserving schema/idle, mergeable_state unknown — needs manual rebase). No new cracks. Automation confirmation holds: after first set, human does nothing and idle copies probes. Potential 9.5/10 holds. Pros/cons unchanged. Contribution: refreshed list + daily compile. Highest next: clean rebase+merge of PR#9 (close #8), then one small crack (interruption stub, workflow re-enable, or coordinator evidence gate). Everyday growth via reliability. Small features tracked; close one per cycle to fast-track. No over-investment. Small improvement opportunity: after merge, consider making CPU pressure optional via flag for pure idle speed if evidence saturates, but not now.
 
 ## Daily Update — 2026-12-04 22:15 AEST (Grok independent reconfirm)
 Independent full line-by-line re-read of engine/cycle_runner.py (idle path still zero-input proven, last_cycle.json 2026-11-20 valid) + PR#9 status (still draft/open, clean cpu_pressure_probe implementation preserving schema/idle, mergeable_state unknown — needs manual rebase). No new cracks. Automation confirmation holds: after first set, human does nothing and idle copies probes. Potential 9.5/10 holds. Pros/cons unchanged. Contribution: refreshed list + daily compile. Highest next: clean rebase+merge of PR#9 (close #8), then one small crack (interruption stub, workflow re-enable, or coordinator evidence gate). Everyday growth via reliability. Small features tracked; close one per cycle to fast-track. No over-investment. Small improvement opportunity: after merge, consider making CPU pressure optional via flag for pure idle speed if evidence saturates, but not now.
