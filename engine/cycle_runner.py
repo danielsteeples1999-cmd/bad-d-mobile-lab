@@ -121,6 +121,9 @@ def run_cycle(experiment_id: str, question: str, fixture_path: Optional[str] = N
     elif 'TIMEOUT' in experiment_id:
         status = "blocked"
         decision = "Timeout attack stub."
+    elif 'INTERRUPT' in experiment_id:
+        status = "blocked"
+        decision = "Interruption attack stub: simulated mid-probe interrupt, fail-closed recorded cleanly."
 
     duration = time.perf_counter() - start
     result = CycleResult(
