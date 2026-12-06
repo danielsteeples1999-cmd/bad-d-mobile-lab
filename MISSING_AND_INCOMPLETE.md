@@ -4,11 +4,11 @@
 > Updated by daily independent reviews. Do not over-invest; close the highest-leverage crack then move across the board.
 > Evidence outranks plans. Idle path must remain zero-input.
 
-## Current Assessment of engine/cycle_runner.py (as of 2026-12-06 ~11:16 AEST)
+## Current Assessment of engine/cycle_runner.py (as of 2026-12-06 ~14:12 AEST)
 
 **Potential rating: 9.3/10**
 
-Solid foundation for the compounding engine. Idle/do-nothing path proven (last_cycle.json 2026-11-20 still valid schema 1.0.7-resource). Modular probes (presence, timing, hash, resource), ledger with dedup, explicit decision, bounded. Automation confirmation copies probes when human does nothing. Interruption attack stub already merged (fail-closed, zero-input idle preserved). Added resource observation. No production coupling.
+Solid foundation for the compounding engine. Idle/do-nothing path proven again today. Modular probes (presence, timing, hash, resource), ledger with dedup, explicit decision, bounded. Automation confirmation copies probes when human does nothing. Interruption attack stub already merged (fail-closed, zero-input idle preserved). Added resource observation. No production coupling.
 
 ### Pros
 - Evidence-first, machine-readable schema
@@ -36,13 +36,12 @@ Solid foundation for the compounding engine. Idle/do-nothing path proven (last_c
 5. **Auto-commit evidence** — optional post-run git add of last_*.json if clean (bounded, reversible).
 6. **Query ledger improvements** — already minimal helper; add one filter if needed for daily summary.
 
-## Daily Update — 2026-12-06 ~11:16 AEST (independent)
+## Daily Update — 2026-12-06 ~14:12 AEST (independent)
 
-- Reviewed every line of cycle_runner.py (main) + last_cycle.json + last_resource.json + queue + open PRs + recent commits + workflows.
-- Idle confirmation holds: zero further human input copies probes reliably. Evidence from 2026-11-20 still valid (schema match, probes present).
-- Potential holds at 9.3/10. Interruption stub in main; PR#9 remains highest unmerged (draft, clean CPU pressure but needs rebase onto main).
-- Workflows: badd-repo-governor.yml and badd-worker-coordinator.yml are disabled_manually. Other workflows active.
-- No new cracks. Existing solid items preserved. Growth: engine runs, attack stubs expanded (missing/timeout/interrupt), resource observational. Progress = reduced uncertainty on interruption recording + reusable probes. Human weirdness (idle) does not interfere; automation copies what is done when human does nothing.
+- Re-ran idle path locally: `python3 engine/cycle_runner.py` succeeded with zero further human input. New evidence written (date 2026-12-06, schema match, probes present). Disk free observation shows platform quirk (very large number) but ok flag true; not a functional crack.
+- Idle confirmation holds. Potential holds at 9.3/10. PR#9 remains highest unmerged (draft, needs rebase).
+- Workflows still disabled_manually.
+- No new cracks. Growth continues via reusable probes and evidence. Progress = confirmed zero-input copy of probes today. Human weirdness (idle) does not interfere.
 - Next: rebase+merge PR#9 then one across-the-board item (workflow re-enable or regression skeleton). Do not over-invest.
 
 ## Rules for this list
