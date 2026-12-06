@@ -4,7 +4,7 @@
 > Updated by daily independent reviews. Do not over-invest; close the highest-leverage crack then move across the board.
 > Evidence outranks plans. Idle path must remain zero-input.
 
-## Current Assessment of engine/cycle_runner.py (as of 2026-12-06 AEST)
+## Current Assessment of engine/cycle_runner.py (as of 2026-12-06 ~11:16 AEST)
 
 **Potential rating: 9.3/10**
 
@@ -36,14 +36,14 @@ Solid foundation for the compounding engine. Idle/do-nothing path proven (last_c
 5. **Auto-commit evidence** — optional post-run git add of last_*.json if clean (bounded, reversible).
 6. **Query ledger improvements** — already minimal helper; add one filter if needed for daily summary.
 
-## Daily Update — 2026-12-06 AEST (independent)
+## Daily Update — 2026-12-06 ~11:16 AEST (independent)
 
-- Reviewed every line of cycle_runner.py (main) + last_cycle.json + queue + open PRs + recent commits + workflows.
-- Idle confirmation holds: zero further human input copies probes reliably. Evidence from 2026-11-20 still valid (schema match).
-- Potential holds at 9.3 after prior interruption stub addition. Interruption is now in main; PR#9 is the remaining highest unmerged (draft, clean CPU pressure but needs rebase).
+- Reviewed every line of cycle_runner.py (main) + last_cycle.json + last_resource.json + queue + open PRs + recent commits + workflows.
+- Idle confirmation holds: zero further human input copies probes reliably. Evidence from 2026-11-20 still valid (schema match, probes present).
+- Potential holds at 9.3/10. Interruption stub in main; PR#9 remains highest unmerged (draft, clean CPU pressure but needs rebase onto main).
 - Workflows: badd-repo-governor.yml and badd-worker-coordinator.yml are disabled_manually. Other workflows active.
-- No new cracks. Existing solid items preserved. Growth: engine runs, attack stubs expanded (missing/timeout/interrupt), resource observational. Progress = reduced uncertainty on interruption recording + reusable probes.
-- Next: rebase+merge PR#9 then one across-the-board item (workflow re-enable or regression skeleton).
+- No new cracks. Existing solid items preserved. Growth: engine runs, attack stubs expanded (missing/timeout/interrupt), resource observational. Progress = reduced uncertainty on interruption recording + reusable probes. Human weirdness (idle) does not interfere; automation copies what is done when human does nothing.
+- Next: rebase+merge PR#9 then one across-the-board item (workflow re-enable or regression skeleton). Do not over-invest.
 
 ## Rules for this list
 - Keep short. Demote answered items.
