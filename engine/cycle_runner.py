@@ -53,6 +53,27 @@ def get_resource_probe() -> Dict[str, Any]:
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
+def bounded_cpu_pressure(duration_s: float = 2.0) -> Dict[str, Any]:
+    """Bounded single-process CPU burn. Records wall time, CPU time, iterations."""
+    start_wall = time.perf_counter()
+    start_ru = resource.getrusage(resource.RUSAGE_SELF)
+    iterations = 0
+    while time.perf_counter() - start_wall < duration_s:
+        # Cheap burn: integer arithmetic
+        for _ in range(10000):
+            iterations += 1
+            _ = iterations * 3 + 1
+    wall = time.perf_counter() - start_wall
+    end_ru = resource.getrusage(resource.RUSAGE_SELF)
+    cpu_time = (end_ru.ru_utime - start_ru.ru_utime) + (end_ru.ru_stime - start_ru.ru_stime)
+    return {
+        "wall_s": round(wall, 4),
+        "cpu_time_s": round(cpu_time, 4),
+        "iterations": iterations,
+        "target_s": duration_s,
+        "ok": True
+    }
+
 def multi_run_timing(path: str, n: int = 3) -> Dict[str, Any]:
     """Multi-run timing for os.stat + open()."""
     times_stat = []
@@ -113,6 +134,8 @@ def run_cycle(experiment_id: str, question: str, fixture_path: Optional[str] = N
             probes['hash'] = file_hash(fixture_path)
 
     probes['resource'] = get_resource_probe()
+    # Bounded CPU pressure (always on idle path; under budget)
+    probes['cpu_pressure'] = bounded_cpu_pressure(2.0)
 
     # Simple attack stubs
     if experiment_id.endswith('-ATTACK-MISSING'):
@@ -143,7 +166,7 @@ def run_cycle(experiment_id: str, question: str, fixture_path: Optional[str] = N
     with open('engine/last_cycle.json', 'w') as f:
         json.dump(asdict(result), f, indent=2)
     with open('engine/last_resource.json', 'w') as f:
-        json.dump(probes.get('resource', {}), f, indent=2)
+        json.dump({**probes.get('resource', {}), **probes.get('cpu_pressure', {})}, f, indent=2)
 
     append_to_ledger(result)
     return result
