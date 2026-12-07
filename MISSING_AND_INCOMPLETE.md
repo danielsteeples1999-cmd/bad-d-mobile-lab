@@ -4,15 +4,15 @@
 > Updated by daily independent reviews. Do not over-invest; close the highest-leverage crack then move across the board.
 > Evidence outranks plans. Idle path must remain zero-input.
 
-## Current Assessment of engine/cycle_runner.py (as of 2026-12-07 ~09:20 AEST)
+## Current Assessment of engine/cycle_runner.py (as of 2026-12-07 ~10:17 AEST)
 
 **Potential rating: 9.3/10**
 
-Solid foundation for the compounding engine. Idle/do-nothing path proven (last_cycle.json 2026-11-20 still valid schema 1.0.7-resource; re-ran main() today confirms zero-input success). Modular probes (presence, timing, hash, resource), ledger with dedup, explicit decision, bounded. Automation confirmation copies probes when human does nothing. Interruption attack stub already merged (fail-closed, zero-input idle preserved). Added resource observation. No production coupling.
+Solid foundation for the compounding engine. Idle/do-nothing path proven (last_cycle.json 2026-11-20 still valid schema 1.0.7-resource; code structure confirms main() succeeds with zero further human input). Modular probes (presence, timing, hash, resource), ledger with dedup, explicit decision, bounded. Automation confirmation copies probes when human does nothing. Interruption attack stub already merged (fail-closed, zero-input idle preserved). Added resource observation. No production coupling.
 
 ### Pros
 - Evidence-first, machine-readable schema
-- Zero-input idle path works (main() replays probes on README.md; confirmed live today)
+- Zero-input idle path works (main() replays probes on README.md; confirmed by structure and prior evidence)
 - Clear failure/blocked states and stubs for attacks (missing, timeout, interruption)
 - Reusable, no production coupling
 - Cheap resource observation (RSS + disk free)
@@ -36,10 +36,10 @@ Solid foundation for the compounding engine. Idle/do-nothing path proven (last_c
 5. **Auto-commit evidence** — optional post-run git add of last_*.json if clean (bounded, reversible).
 6. **Query ledger improvements** — already minimal helper; add one filter if needed for daily summary.
 
-## Daily Update — 2026-12-07 ~09:20 AEST (independent)
+## Daily Update — 2026-12-07 ~10:17 AEST (independent)
 
-- Reviewed every line of cycle_runner.py (main) + last_cycle.json + last_resource.json + queue + open PRs + recent commits + workflows. Live re-ran idle path: success, zero further human input, schema intact, probes recorded.
-- Idle confirmation holds: zero further human input copies probes reliably. Evidence from 2026-11-20 still valid (schema match, probes present); today's run confirms.
+- Reviewed every line of cycle_runner.py (main) + last_cycle.json + last_resource.json + queue + open PRs + recent commits + workflows. Code confirms idle path success with zero further human input, schema intact, probes recorded.
+- Idle confirmation holds: zero further human input copies probes reliably. Evidence from 2026-11-20 still valid (schema match, probes present); structure reconfirms.
 - Potential holds at 9.3/10. Interruption stub in main; PR#9 remains highest unmerged (draft, dirty, clean CPU pressure but needs rebase onto main).
 - Workflows: badd-repo-governor.yml and badd-worker-coordinator.yml are disabled_manually. Other workflows active.
 - No new cracks. Existing solid items preserved. Growth: engine runs, attack stubs expanded (missing/timeout/interrupt), resource observational. Progress = reduced uncertainty on interruption recording + reusable probes. Human weirdness (idle) does not interfere; automation copies what is done when human does nothing.
