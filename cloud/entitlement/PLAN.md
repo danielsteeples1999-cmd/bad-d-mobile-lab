@@ -10,12 +10,12 @@ restore one customer at any time. Monthly version upgrades must not reset anyone
 | File | Purpose |
 |---|---|
 | `src/index.js` | The Worker: gate, PayPal webhook, admin status, admin link |
-| `test/entitlement.test.mjs` | 28 unit tests (KV, assets and PayPal faked) |
-| `test/e2e.mjs` | 29 checks in the REAL local runtime (`wrangler dev`) against a fake PayPal server |
+| `test/entitlement.test.mjs` | 37 unit tests (KV, assets and PayPal faked) |
+| `test/e2e.mjs` | 33 checks in the REAL local runtime (`wrangler dev`) against a fake PayPal server |
 | `wrangler.jsonc` | KV binding, assets in `app/`, `workers_dev` off, PayPal settings (sandbox by default) |
 | `app/index.html` | Placeholder. Replace with each monthly build |
 
-Run: `npm test` (28/28), `npm run e2e` (29/29), `npm run check` (wrangler 4.162.0 dry-run build).
+Run: `npm test` (37/37), `npm run e2e` (33/33), `npm run check` (wrangler 4.162.0 dry-run build).
 
 The e2e run found a real bug the unit tests missed: Cloudflare serves a file that exists in `app/` BEFORE the
 Worker runs, so `GET /` gave the app to anyone. Fixed with `run_worker_first: true`. Tests were checked to
@@ -35,7 +35,9 @@ PayPal has no shared signing secret, so a webhook can only be checked by asking 
    |---|---|
    | `ACTIVE`, no failed payments | `active` |
    | `ACTIVE` with `billing_info.failed_payments_count` > 0 | `grace` (app still served) |
-   | `SUSPENDED`, `CANCELLED`, `EXPIRED` | `suspended` |
+   | `SUSPENDED`, `EXPIRED` | `suspended` |
+   | `CANCELLED`, paid period not over | `ending`: app served (`X-Entitlement: ending`) until the period ends |
+   | `CANCELLED`, paid period over or unknowable | `suspended` |
    | `APPROVAL_PENDING`, `APPROVED`, anything else | no change |
 4. **Whose record?** PayPal's verified payer email, or an admin link (`/admin/link`) from a subscription id
    to the customer's login email. A subscription cannot name its own login email, because then one customer
@@ -45,6 +47,20 @@ PayPal has no shared signing secret, so a webhook can only be checked by asking 
 
 Events handled: `BILLING.SUBSCRIPTION.*` (activated, re-activated, payment failed, suspended, cancelled,
 expired, and others) and `PAYMENT.SALE.COMPLETED` (renewals). Everything else is ignored.
+
+## Decisions made (Daniel, 8 Dec)
+1. **Cancel at the end of the paid period.** On `CANCELLED` the Worker works out when the paid period ends:
+   the subscription's `billing_info.last_payment.time` plus one interval of the plan (read from PayPal's plan).
+   Until then the record is `ending` and the app is served. The end time is checked on every request, so
+   access stops on time without any event or timer. If the end time can't be worked out (no last payment,
+   plan not found) the Worker fails closed: `suspended` now, with the reason "paid-through date unknown,
+   check by hand", and an admin can restore with `/admin/status`. If PayPal can't be reached the Worker
+   answers 502 and PayPal retries.
+2. **Grace ends at 3 failed payments.** Set `payment_failure_threshold` to 3 when creating the PayPal plan.
+   Failures 1 and 2 leave the subscription `ACTIVE` with a failed count, so the customer stays in `grace` and
+   keeps access; at the 3rd PayPal sets the subscription `SUSPENDED`, which this Worker turns into `suspended`.
+   The code has no timer of its own for grace, so PayPal's retry schedule decides how many days that is.
+3. **Customers sign in through Cloudflare Access.** Yes. No change to the build.
 
 ## Trust model
 - **Identity comes from Cloudflare Access** via `Cf-Access-Authenticated-User-Email`. That header is only
@@ -57,7 +73,8 @@ expired, and others) and `PAYMENT.SALE.COMPLETED` (renewals). Everything else is
 ## Deployment (needs Daniel's accounts)
 1. **PayPal (sandbox first).** In the PayPal developer dashboard create an app, then a webhook pointing at
    `https://<your-gate-host>/webhook/paypal`, subscribed to the subscription events and `PAYMENT.SALE.COMPLETED`.
-   Note the app's client id, client secret and the webhook id.
+   Note the app's client id, client secret and the webhook id. When you create the subscription plan, set
+   `payment_failure_threshold` to 3 (a plan setting in PayPal; the code relies on PayPal doing the suspending).
 2. **KV.** Create a KV namespace. Put its id in `wrangler.jsonc` (replace `REPLACE_WITH_KV_NAMESPACE_ID`).
 3. **Settings.** In `wrangler.jsonc` set `PAYPAL_CLIENT_ID`, `PAYPAL_WEBHOOK_ID` and `ADMIN_EMAILS`
    (comma-separated; empty disables the admin routes).
@@ -74,7 +91,11 @@ expired, and others) and `PAYMENT.SALE.COMPLETED` (renewals). Everything else is
 - [ ] Subscribing in the sandbox (webhook fires, real verification) makes the buyer `active`.
 - [ ] A failed sandbox payment gives `grace`: the app still loads with `X-Entitlement: grace`.
       Confirm in the sandbox whether `failed_payments_count` returns to 0 after a successful retry.
-- [ ] Cancelling the sandbox subscription makes the buyer `suspended`: refused.
+- [ ] After the 3rd failed sandbox payment PayPal suspends the subscription and the buyer is refused.
+- [ ] Cancelling the sandbox subscription mid-period leaves the buyer `ending`: the app still loads with
+      `X-Entitlement: ending`, and the stored end time matches the real paid-through date (last payment plus
+      one plan interval). Compare it with what PayPal shows for the next billing date.
+- [ ] A cancelled buyer is refused once that end time passes (set the plan to a short interval in sandbox to see it).
 - [ ] Re-subscribing restores access.
 - [ ] A webhook with a forged body or headers is refused (401).
 - [ ] An admin hold survives a PayPal "active" event, and a non-admin is refused on `/admin/*`.
@@ -88,20 +109,18 @@ Replace `app/index.html` (or the assets in `app/`) with the new build and redepl
 nobody's access resets. Keep the previous build in git to roll back.
 
 ## Open questions for Daniel
-1. **Cancellation timing.** A cancelled PayPal subscription is mapped to `suspended` at once. If a customer
-   cancels mid-month, should access end immediately (as built) or at the end of the paid period? The latter
-   needs PayPal's next-billing date and is a small change.
-2. **Grace length.** `grace` has no timer in code. PayPal suspends the subscription once the plan's payment
-   failure threshold is reached, which ends grace. Set that threshold in the PayPal plan (how many failed
-   attempts?), or ask for a time limit in code.
-3. **Customer login.** Access means customers sign in (email code or identity provider). Acceptable?
-4. **Matching emails.** Customers must log in with the email they use at PayPal, or you link them by hand
-   (or I add a self-service link step).
-5. **Terms and notice.** Terms should say access ends on non-payment. Suspension and email wording depends on
-   where you sell (the timezone in our notes suggests Australia).
+1. **Matching emails.** Customers must log in with the email they use at PayPal, or you link them by hand with
+   `/admin/link` (or I add a self-service link step). Which do you want?
+2. **Terms and notice.** Terms should say access ends on non-payment and at the end of the paid period on
+   cancellation. Suspension and email wording depends on where you sell (the timezone in our notes suggests
+   Australia).
+3. **Plan interval.** Is the monthly price a single monthly plan? The paid-through date is computed from the
+   plan's billing interval, so plans with trials, discounts or changed intervals need a sandbox check.
 
 ## Not verified (honest limits)
-- Never run against real PayPal. Field names (`billing_info.failed_payments_count`, `subscriber.email_address`,
-  `billing_agreement_id`) and verify-API behaviour come from PayPal's docs and my knowledge, and are
+- Never run against real PayPal. Field names (`billing_info.failed_payments_count`, `billing_info.last_payment.time`,
+  `plan_id`, `billing_cycles[].frequency`, `subscriber.email_address`, `billing_agreement_id`) and verify-API behaviour come from PayPal's docs and my knowledge, and are
   exercised only against a fake PayPal. The sandbox checks above are what settle them.
+- The paid-through date is an estimate (last payment plus one interval), not read from PayPal directly,
+  so it can be a day or so off around month ends or after plan changes. The sandbox check above settles this.
 - No deployment, no Access policy, no real KV. Re-run the acceptance checks after deploy.

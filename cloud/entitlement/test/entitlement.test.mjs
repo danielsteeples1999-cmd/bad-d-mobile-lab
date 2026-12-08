@@ -2,7 +2,7 @@
 // Real-runtime behaviour is covered separately by test/e2e.mjs against `wrangler dev`.
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import worker, { normaliseEmail, subscriptionIdOf, statusFromSubscription } from '../src/index.js';
+import worker, { normaliseEmail, subscriptionIdOf, statusFromSubscription, addInterval, allowsAccess } from '../src/index.js';
 
 const ADMIN = 'owner@example.test';
 const realFetch = globalThis.fetch;
@@ -27,7 +27,7 @@ function fakeEnv() {
 // A fake PayPal API. `paypal.verdict` and `paypal.subscriptions` are set per test; `paypal.calls` records requests.
 let paypal;
 beforeEach(() => {
-  paypal = { verdict: 'SUCCESS', subscriptions: {}, calls: [], tokenStatus: 200, subStatus: 200 };
+  paypal = { verdict: 'SUCCESS', subscriptions: {}, plans: {}, calls: [], tokenStatus: 200, subStatus: 200, planStatus: 200 };
   globalThis.fetch = async (url, init = {}) => {
     const u = new URL(url);
     paypal.calls.push({ path: u.pathname, method: init.method || 'GET', body: init.body, headers: init.headers });
@@ -38,6 +38,12 @@ beforeEach(() => {
     }
     if (u.pathname === '/v1/notifications/verify-webhook-signature') {
       return new Response(JSON.stringify({ verification_status: paypal.verdict }), { status: 200 });
+    }
+    const pm = u.pathname.match(/^\/v1\/billing\/plans\/([^/]+)$/);
+    if (pm) {
+      const plan = paypal.plans[pm[1]];
+      if (paypal.planStatus !== 200) return new Response('{}', { status: paypal.planStatus });
+      return plan ? new Response(JSON.stringify(plan), { status: 200 }) : new Response('{}', { status: 404 });
     }
     const m = u.pathname.match(/^\/v1\/billing\/subscriptions\/([^/]+)$/);
     if (m) {
@@ -243,6 +249,118 @@ test('webhook: bad JSON body -> 400 before any PayPal call', async () => {
   const { req } = hook('x', {}, { rawOverride: '{nope' });
   assert.equal((await worker.fetch(req, env)).status, 400);
   assert.equal(paypal.calls.length, 0);
+});
+
+
+// ---- cancel at the end of the paid period ---------------------------------
+
+const DAY = 86400000;
+const MONTHLY = { billing_cycles: [{ tenure_type: 'REGULAR', frequency: { interval_unit: 'MONTH', interval_count: 1 } }] };
+function cancelled(email, daysSincePaid, planId = 'P-MONTHLY1') {
+  return { status: 'CANCELLED', plan_id: planId, subscriber: { email_address: email }, billing_info: { last_payment: { time: new Date(Date.now() - daysSincePaid * DAY).toISOString() }, failed_payments_count: 0 } };
+}
+
+test('cancelled mid-period: access continues (ending) until the paid period ends, then stops with no event needed', async () => {
+  const env = fakeEnv();
+  paypal.plans['P-MONTHLY1'] = MONTHLY;
+  paypal.subscriptions['I-CAN1'] = cancelled('end@example.test', 10); // paid 10 days ago, monthly
+  const res = await worker.fetch(hook('BILLING.SUBSCRIPTION.CANCELLED', { id: 'I-CAN1' }).req, env);
+  const body = await res.json();
+  assert.equal(body.status, 'ending');
+  assert.ok(body.until > Date.now() + 15 * DAY && body.until < Date.now() + 25 * DAY, 'about 20 days left');
+  const served = await worker.fetch(appReq('end@example.test'), env);
+  assert.equal(served.status, 200);
+  assert.equal(served.headers.get('X-Entitlement'), 'ending');
+  // Time passes: the stored end time is now in the past. No webhook arrives, and access must still stop.
+  const rec = JSON.parse(env.store.get('cust:end@example.test'));
+  rec.until = Date.now() - 1000;
+  env.store.set('cust:end@example.test', JSON.stringify(rec));
+  assert.equal((await worker.fetch(appReq('end@example.test'), env)).status, 403);
+});
+
+test('cancelled after the paid period already ended: suspended at once', async () => {
+  const env = fakeEnv();
+  paypal.plans['P-MONTHLY1'] = MONTHLY;
+  paypal.subscriptions['I-CAN2'] = cancelled('old@example.test', 45);
+  await worker.fetch(hook('BILLING.SUBSCRIPTION.CANCELLED', { id: 'I-CAN2' }).req, env);
+  assert.equal(JSON.parse(env.store.get('cust:old@example.test')).status, 'suspended');
+  assert.equal((await worker.fetch(appReq('old@example.test'), env)).status, 403);
+});
+
+test('cancelled and the paid-through date cannot be worked out: fails closed (suspended, reason says check by hand)', async () => {
+  const env = fakeEnv();
+  paypal.subscriptions['I-CAN3'] = { status: 'CANCELLED', plan_id: 'P-MONTHLY1', subscriber: { email_address: 'noinfo@example.test' }, billing_info: {} }; // no last_payment
+  paypal.subscriptions['I-CAN4'] = cancelled('noplan@example.test', 5); // plan not found at PayPal (404)
+  await worker.fetch(hook('BILLING.SUBSCRIPTION.CANCELLED', { id: 'I-CAN3' }).req, env);
+  await worker.fetch(hook('BILLING.SUBSCRIPTION.CANCELLED', { id: 'I-CAN4' }).req, env);
+  for (const who of ['noinfo', 'noplan']) {
+    const rec = JSON.parse(env.store.get(`cust:${who}@example.test`));
+    assert.equal(rec.status, 'suspended');
+    assert.match(rec.reason, /paid-through date unknown/);
+    assert.equal((await worker.fetch(appReq(`${who}@example.test`), env)).status, 403);
+  }
+});
+
+test('cancelled and the plan lookup is down: 502 so PayPal retries, nothing written', async () => {
+  const env = fakeEnv();
+  paypal.subscriptions['I-CAN5'] = cancelled('retry@example.test', 5);
+  paypal.planStatus = 500;
+  assert.equal((await worker.fetch(hook('BILLING.SUBSCRIPTION.CANCELLED', { id: 'I-CAN5' }).req, env)).status, 502);
+  assert.equal(env.store.size, 0);
+});
+
+test('an ending record with a missing or non-numeric end time is denied', () => {
+  assert.equal(allowsAccess({ status: 'ending' }), false);
+  assert.equal(allowsAccess({ status: 'ending', until: 'tomorrow' }), false);
+  assert.equal(allowsAccess({ status: 'ending', until: Date.now() + 1000 }), true);
+  assert.equal(allowsAccess({ status: 'ending', until: Date.now() - 1 }), false);
+  assert.equal(allowsAccess(null), false);
+});
+
+test('an admin cannot set the internal ending status', async () => {
+  const env = fakeEnv();
+  assert.equal((await worker.fetch(adminReq('/admin/status', ADMIN, { email: 'a@example.test', status: 'ending' }), env)).status, 400);
+});
+
+test('re-subscribing after a cancel restores active', async () => {
+  const env = fakeEnv();
+  paypal.plans['P-MONTHLY1'] = MONTHLY;
+  paypal.subscriptions['I-OLD1'] = cancelled('back@example.test', 5);
+  await worker.fetch(hook('BILLING.SUBSCRIPTION.CANCELLED', { id: 'I-OLD1' }).req, env);
+  assert.equal(JSON.parse(env.store.get('cust:back@example.test')).status, 'ending');
+  paypal.subscriptions['I-NEW1'] = sub('ACTIVE', 'back@example.test');
+  await worker.fetch(hook('BILLING.SUBSCRIPTION.ACTIVATED', { id: 'I-NEW1' }).req, env);
+  const rec = JSON.parse(env.store.get('cust:back@example.test'));
+  assert.equal(rec.status, 'active');
+  assert.equal(rec.until, undefined);
+});
+
+test('addInterval: days, weeks, months (with month-end clamp) and years', () => {
+  const t = (iso) => Date.parse(iso);
+  assert.equal(addInterval(t('2026-12-08T00:00:00Z'), 'DAY', 10), t('2026-12-18T00:00:00Z'));
+  assert.equal(addInterval(t('2026-12-08T00:00:00Z'), 'WEEK', 2), t('2026-12-22T00:00:00Z'));
+  assert.equal(addInterval(t('2026-01-31T10:00:00Z'), 'MONTH', 1), t('2026-02-28T10:00:00Z')); // clamped
+  assert.equal(addInterval(t('2028-01-31T10:00:00Z'), 'MONTH', 1), t('2028-02-29T10:00:00Z')); // leap year
+  assert.equal(addInterval(t('2026-12-15T00:00:00Z'), 'MONTH', 1), t('2027-01-15T00:00:00Z')); // year rollover
+  assert.equal(addInterval(t('2026-08-31T00:00:00Z'), 'MONTH', 3), t('2026-11-30T00:00:00Z'));
+  assert.equal(addInterval(t('2024-02-29T00:00:00Z'), 'YEAR', 1), t('2025-02-28T00:00:00Z'));
+  assert.equal(addInterval(t('2026-12-08T00:00:00Z'), 'FORTNIGHT', 1), null);
+});
+
+// ---- three failed payments ------------------------------------------------
+
+test('failed payments: 1 and 2 keep access (grace); PayPal suspends the plan at the 3rd failure and access stops', async () => {
+  const env = fakeEnv();
+  const step = async (s) => { paypal.subscriptions['I-FAIL1'] = s; await worker.fetch(hook('BILLING.SUBSCRIPTION.PAYMENT.FAILED', { id: 'I-FAIL1' }).req, env); };
+  const get = () => worker.fetch(appReq('fail@example.test'), env);
+  await step(sub('ACTIVE', 'fail@example.test', 1));
+  assert.equal((await get()).status, 200);
+  await step(sub('ACTIVE', 'fail@example.test', 2));
+  const second = await get();
+  assert.equal(second.status, 200);
+  assert.equal(second.headers.get('X-Entitlement'), 'grace');
+  await step(sub('SUSPENDED', 'fail@example.test', 3)); // what PayPal does when payment_failure_threshold (3) is reached
+  assert.equal((await get()).status, 403);
 });
 
 // ---- admin ---------------------------------------------------------------

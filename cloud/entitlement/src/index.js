@@ -17,8 +17,8 @@
 //     cannot name its own login email (that would let one customer suspend another).
 //   - An admin `hold` stops webhooks from changing a record (a hand suspension sticks).
 
-const STATUSES = new Set(['active', 'grace', 'suspended']);
-const ALLOWED = new Set(['active', 'grace']);
+const STATUSES = new Set(['active', 'grace', 'suspended']); // what an admin may set
+const RECORD_STATUSES = new Set([...STATUSES, 'ending']); // `ending` = cancelled but paid through `until`, set only by PayPal events
 const SUB_ID_RE = /^[A-Za-z0-9-]{3,64}$/;
 const DEFAULT_PAYPAL_API = 'https://api-m.sandbox.paypal.com'; // sandbox unless PAYPAL_API_BASE says live
 
@@ -37,12 +37,12 @@ export default {
     if (!email) return json({ error: 'sign in required' }, 401);
 
     const record = await readRecord(env, email);
-    if (!record || !ALLOWED.has(record.status)) return json({ error: 'access not active' }, 403);
+    if (!allowsAccess(record)) return json({ error: 'access not active' }, 403);
 
     const res = await env.ASSETS.fetch(request);
     const out = new Response(res.body, res);
     out.headers.set('Cache-Control', 'private, no-store');
-    if (record.status === 'grace') out.headers.set('X-Entitlement', 'grace');
+    if (record.status === 'grace' || record.status === 'ending') out.headers.set('X-Entitlement', record.status);
     return out;
   },
 };
@@ -54,15 +54,22 @@ export async function readRecord(env, email) {
   if (!raw) return null;
   try {
     const r = JSON.parse(raw);
-    return STATUSES.has(r.status) ? r : null;
+    return RECORD_STATUSES.has(r.status) ? r : null;
   } catch {
     return null; // corrupt record: deny
   }
 }
 
+// `ending` has an end time and is checked on every request, so no timer or event is needed when the paid period runs out.
+export function allowsAccess(record, nowMs = Date.now()) {
+  if (!record) return false;
+  if (record.status === 'active' || record.status === 'grace') return true;
+  return record.status === 'ending' && Number.isFinite(record.until) && nowMs < record.until;
+}
+
 // Webhook writes (`fromAdmin` false) never change a record that has an admin hold.
 // Writes are also ignored if older than the stored record.
-export async function writeRecord(env, email, status, eventTimeMs, reason, { fromAdmin = false, hold = false } = {}) {
+export async function writeRecord(env, email, status, eventTimeMs, reason, { fromAdmin = false, hold = false, until } = {}) {
   const key = recordKey(email);
   const current = await env.ENTITLEMENTS.get(key);
   if (current) {
@@ -73,6 +80,7 @@ export async function writeRecord(env, email, status, eventTimeMs, reason, { fro
     } catch { /* overwrite corrupt record */ }
   }
   const record = { status, eventTimeMs, reason, hold: fromAdmin ? hold : false, updatedAt: new Date().toISOString() };
+  if (status === 'ending') record.until = until;
   await env.ENTITLEMENTS.put(key, JSON.stringify(record));
   return { applied: true, record };
 }
@@ -177,6 +185,44 @@ export function statusFromSubscription(sub) {
   }
 }
 
+// Add one billing interval to a date, clamping the day (31 Jan + 1 month = 28/29 Feb).
+export function addInterval(fromMs, unit, count) {
+  const d = new Date(fromMs);
+  const n = Number(count) || 1;
+  switch (unit) {
+    case 'DAY': d.setUTCDate(d.getUTCDate() + n); return d.getTime();
+    case 'WEEK': d.setUTCDate(d.getUTCDate() + 7 * n); return d.getTime();
+    case 'MONTH':
+    case 'YEAR': {
+      const months = unit === 'YEAR' ? 12 * n : n;
+      const day = d.getUTCDate();
+      d.setUTCDate(1);
+      d.setUTCMonth(d.getUTCMonth() + months);
+      const lastDay = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate();
+      d.setUTCDate(Math.min(day, lastDay));
+      return d.getTime();
+    }
+    default: return null;
+  }
+}
+
+// When does the customer's paid period end? Last payment time + one billing interval of the plan.
+// Returns null if it cannot be worked out (then the caller fails closed: suspended now).
+// Throws if PayPal can't be reached, so the webhook answers 502 and PayPal retries.
+async function paidThroughMs(env, sub) {
+  const lastPaid = Date.parse(sub.billing_info && sub.billing_info.last_payment && sub.billing_info.last_payment.time);
+  if (!Number.isFinite(lastPaid) || typeof sub.plan_id !== 'string' || !SUB_ID_RE.test(sub.plan_id)) return null;
+  const token = await paypalToken(env);
+  const res = await fetch(`${apiBase(env)}/v1/billing/plans/${sub.plan_id}`, { headers: { Authorization: `Bearer ${token}` } });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`plan lookup ${res.status}`);
+  const plan = await res.json();
+  const cycle = (plan.billing_cycles || []).find((c) => c.tenure_type === 'REGULAR') || (plan.billing_cycles || [])[0];
+  const f = cycle && cycle.frequency;
+  if (!f) return null;
+  return addInterval(lastPaid, f.interval_unit, f.interval_count);
+}
+
 async function paypalWebhook(request, env) {
   const raw = await request.text();
   if (raw.length > 65536) return json({ error: 'too large' }, 413);
@@ -198,15 +244,25 @@ async function paypalWebhook(request, env) {
     sub = await res.json();
   } catch { return json({ error: 'subscription lookup failed' }, 502); }
 
-  const status = statusFromSubscription(sub);
+  let status = statusFromSubscription(sub);
   if (!status) return json({ ignored: true, subscriptionStatus: sub.status }, 200);
+
+  // Cancelled: the customer keeps access until the end of the period they paid for.
+  let until;
+  let reasonNote = '';
+  if (sub.status === 'CANCELLED') {
+    let end = null;
+    try { end = await paidThroughMs(env, sub); } catch { return json({ error: 'plan lookup failed' }, 502); }
+    if (end && end > Date.now()) { status = 'ending'; until = end; }
+    else if (!end) reasonNote = ' (paid-through date unknown: suspended now, check by hand)';
+  }
 
   const linked = await env.ENTITLEMENTS.get(linkKey(subId));
   const email = normaliseEmail(linked) || normaliseEmail(sub.subscriber && sub.subscriber.email_address);
   if (!email) return json({ error: 'no customer email on subscription' }, 422);
 
-  const result = await writeRecord(env, email, status, Date.now(), `paypal:${event.event_type}`);
-  return json({ applied: result.applied, why: result.why, status: result.applied ? status : undefined }, 200);
+  const result = await writeRecord(env, email, status, Date.now(), `paypal:${event.event_type}${reasonNote}`, { until });
+  return json({ applied: result.applied, why: result.why, status: result.applied ? status : undefined, until: result.applied ? until : undefined }, 200);
 }
 
 // ---- admin ---------------------------------------------------------------

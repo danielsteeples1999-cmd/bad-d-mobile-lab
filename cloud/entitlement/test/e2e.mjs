@@ -25,6 +25,7 @@ const ppServer = http.createServer((req, res) => {
       pp.verifyBodies.push({ auth: req.headers.authorization, body });
       return send(200, { verification_status: pp.verdict });
     }
+    if (req.url === '/v1/billing/plans/P-E2EMONTHLY') return send(200, { billing_cycles: [{ tenure_type: 'REGULAR', frequency: { interval_unit: 'MONTH', interval_count: 1 } }] });
     if (req.url === `/v1/billing/subscriptions/${SUB}`) return pp.subscription ? send(200, pp.subscription) : send(404, {});
     return send(404, {});
   });
@@ -48,7 +49,8 @@ if (!up) { console.log('FAIL  wrangler dev did not start'); stop(); process.exit
 let fails = 0;
 const check = (name, ok, extra = '') => { console.log(`${ok ? 'PASS' : 'FAIL'}  ${name} ${extra}`); if (!ok) fails++; };
 const as = (who, init = {}) => ({ ...init, headers: { ...(init.headers || {}), ...(who ? { 'Cf-Access-Authenticated-User-Email': who } : {}) } });
-const sub = (status, failed = 0, who = email) => ({ status, subscriber: { email_address: who }, billing_info: { failed_payments_count: failed } });
+const DAY = 86400000;
+const sub = (status, failed = 0, who = email, paidDaysAgo = 3) => ({ status, plan_id: 'P-E2EMONTHLY', subscriber: { email_address: who }, billing_info: { failed_payments_count: failed, last_payment: { time: new Date(Date.now() - paidDaysAgo * DAY).toISOString() } } });
 const PPH = { 'PAYPAL-AUTH-ALGO': 'SHA256withRSA', 'PAYPAL-CERT-URL': 'https://api.sandbox.paypal.com/v1/notifications/certs/C1', 'PAYPAL-TRANSMISSION-ID': 't1', 'PAYPAL-TRANSMISSION-SIG': 's1', 'PAYPAL-TRANSMISSION-TIME': '2026-12-08T01:00:00Z' };
 const hook = (type, resource, headers = PPH, raw) => fetch(`${BASE}/webhook/paypal`, { method: 'POST', headers, body: raw ?? JSON.stringify({ id: 'WH-EVT', event_type: type, resource }) });
 const admin = (path, payload, who = ADMIN) => fetch(`${BASE}${path}`, as(who, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }));
@@ -80,9 +82,24 @@ check('payment failed -> 200', (await hook('BILLING.SUBSCRIPTION.PAYMENT.FAILED'
 r = await gate();
 check('grace -> served with header', r.status === 200 && r.headers.get('x-entitlement') === 'grace');
 
-pp.subscription = sub('CANCELLED');
-check('cancelled -> 200', (await hook('BILLING.SUBSCRIPTION.CANCELLED', { id: SUB })).status === 200);
-check('suspended -> 403', (await gate()).status === 403);
+pp.subscription = sub('ACTIVE', 3);
+pp.subscription.status = 'SUSPENDED'; // PayPal suspends the plan at the 3rd failed payment
+check('3rd failed payment (PayPal suspends) -> 200', (await hook('BILLING.SUBSCRIPTION.SUSPENDED', { id: SUB })).status === 200);
+check('suspended after 3 failures -> 403', (await gate()).status === 403);
+
+pp.subscription = sub('ACTIVE');
+await hook('BILLING.SUBSCRIPTION.ACTIVATED', { id: SUB });
+check('paid again -> served', (await gate()).status === 200);
+
+pp.subscription = sub('CANCELLED', 0, email, 3); // cancelled 3 days into a monthly period
+const cancelRes = await (await hook('BILLING.SUBSCRIPTION.CANCELLED', { id: SUB })).json();
+check('cancelled mid-period -> ending, with an end time ~4 weeks out', cancelRes.status === 'ending' && cancelRes.until > Date.now() + 20 * DAY, JSON.stringify(cancelRes));
+r = await gate();
+check('ending -> still served, header says ending', r.status === 200 && r.headers.get('x-entitlement') === 'ending');
+
+pp.subscription = sub('CANCELLED', 0, email, 45); // the paid period is already over
+await hook('BILLING.SUBSCRIPTION.CANCELLED', { id: SUB });
+check('cancelled after the period ended -> suspended 403', (await gate()).status === 403);
 check('other path also gated (suspended)', (await gate(email, '/anything.js')).status === 403);
 
 pp.subscription = null;
