@@ -287,11 +287,11 @@ OK      E page errors during the probe
 
 **Prove your test works (do this once, put the answer in RESULT.md):**
 
-- The probe has its own check that the page has no errors (E). Also confirm it is the real thing: run it on the OLDER build A59, which has no STYLE DNA. It must not pretend all is well.
+- Run the probe on the OLDER build A59, which has no STYLE DNA button. It must NOT pretend all is well.
   ```
   node cue-tests/a60/a60_verifier_probe.cjs test-copies/prototype-all/BAD-D_PROTO_A59.html test-copies/prototype-all/BAD-D_DJ_MASTER_A59_CUSTOMER.html . --out probe_a59.json
   ```
-  Expected: errors or PROBLEM lines on every V check (A59 has no STYLE DNA button)
+  Expected: PROBLEM V1 ("STYLE DNA button never turned on") and PROBLEM V2/V3/V5/V6/V7 (an error: no button to click). V4, V8 and E read OK, because there is nothing to leak or repaint. The last line says "2 problem(s) found of 5".
 
 **Where to look in the build:**
 

@@ -21,7 +21,8 @@ But STYLE DNA has **one serious flaw and four smaller ones that the builder's pr
 | Packs 1 to 4, same numbers as before (Node) | 0 changed of 19,115 fields |
 | Packs 1 to 4, same numbers in the app, A58 to A60 | 0 changed of 17,072 fields |
 | `note_1` (note taps) | PASS |
-| Carried probes (a54, a53, a52, auto-weird) | see the end of this file |
+| Carried probes, on a quiet machine, one after another: a54 17/17, a53 15/15, a52 10/10, auto-weird 16/16 | all PASS (the builder's own sweep had failed a54 B4 to B7 because the probe pressed PLAY before the song loaded; on a quiet run it passes, which matches their explanation) |
+| Browser probe on A59 (must fail) | reports PROBLEM V1 and PROBLEM V2/V3/V5/V6/V7 (no STYLE DNA button), as it must |
 
 ## New findings (not tested by the builder's probes)
 | # | Finding | How sure | How bad | Test that catches it |
