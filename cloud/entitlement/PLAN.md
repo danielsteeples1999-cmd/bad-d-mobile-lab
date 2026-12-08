@@ -61,6 +61,11 @@ expired, and others) and `PAYMENT.SALE.COMPLETED` (renewals). Everything else is
    keeps access; at the 3rd PayPal sets the subscription `SUSPENDED`, which this Worker turns into `suspended`.
    The code has no timer of its own for grace, so PayPal's retry schedule decides how many days that is.
 3. **Customers sign in through Cloudflare Access.** Yes. No change to the build.
+4. **Australia, single monthly plan.** One plan means one billing interval: the paid-through date is last payment
+   plus one month. Australian notes and draft terms wording are in `AU_NOTES.md`.
+5. **Customers log in with their PayPal email.** The Worker keys each record to the PayPal payer email, so a
+   login with that same email just works with no linking. See "Access setup" below: this needs a deliberate
+   Access policy, because Access only emails a login code to addresses its policy allows.
 
 ## Trust model
 - **Identity comes from Cloudflare Access** via `Cf-Access-Authenticated-User-Email`. That header is only
@@ -69,6 +74,23 @@ expired, and others) and `PAYMENT.SALE.COMPLETED` (renewals). Everything else is
 - **Deny by default.** No record, a corrupt record or an unknown status means no access.
 - **Writers are the verified PayPal webhook and the admin routes only.**
 - **Customers' PayPal email must match their login email**, or an admin must link them.
+
+## Access setup (important: two applications)
+Cloudflare Access sends a one-time PIN only to an address that a policy allows
+([OTP docs](https://developers.cloudflare.com/cloudflare-one/integrations/identity-providers/one-time-pin/)).
+We cannot list every customer's email in Access, so:
+- **Application 1, the app (`/*`):** Include rule = Login method "One-time PIN". Anyone who can receive a code
+  at an email address gets signed in, which proves they own that address. That is deliberately broad, and
+  Cloudflare's docs warn about this pattern in general, so it is safe ONLY because the Worker is the real gate:
+  no record for that email means 403. Do not rely on Access alone for anything here.
+- **Application 2, the admin routes (`/admin/*`):** Include rule = your admin email address(es) only. The more
+  specific path takes precedence, so a customer who signs in cannot even reach `/admin/*`. The Worker also checks
+  `ADMIN_EMAILS`, so there are two locks.
+- **`/webhook/paypal`:** a bypass policy (PayPal can't sign in). Its protection is PayPal's own verification.
+- Check how your Cloudflare account's default login method is set (new organisations may default to Cloudflare's
+  own identity provider rather than OTP). OTP must be an enabled login method for this to work.
+- Customers could also be offered "Sign in with Google", but only the email matters, and it must equal their
+  PayPal email. OTP avoids that mismatch.
 
 ## Deployment (needs Daniel's accounts)
 1. **PayPal (sandbox first).** In the PayPal developer dashboard create an app, then a webhook pointing at
@@ -79,14 +101,14 @@ expired, and others) and `PAYMENT.SALE.COMPLETED` (renewals). Everything else is
 3. **Settings.** In `wrangler.jsonc` set `PAYPAL_CLIENT_ID`, `PAYPAL_WEBHOOK_ID` and `ADMIN_EMAILS`
    (comma-separated; empty disables the admin routes).
 4. **Secret.** `npx wrangler secret put PAYPAL_CLIENT_SECRET`. Never put it in the repo or in chat.
-5. **Access.** Create a Cloudflare Access application for the route: customers and admins may sign in.
-   `/webhook/paypal` must NOT require a login (PayPal can't sign in), so give that path a bypass policy.
-   Its protection is the PayPal verification.
+5. **Access.** Create the applications described in "Access setup" above (app, admin, and the webhook bypass).
 6. **Deploy:** `npx wrangler deploy`. Then run the live checks below in sandbox, then repeat with a live
    PayPal app (`PAYPAL_API_BASE` = `https://api-m.paypal.com`, with its own client id, secret and webhook id).
 
 ## Live acceptance checks (sandbox, then live)
 - [ ] The app is refused with no Access login, and refused on the Worker's direct URL.
+- [ ] A customer who signs in with a code emailed to them (OTP) and has no record is refused by the Worker (403).
+- [ ] A customer signed in by OTP cannot reach `/admin/status` or `/admin/link` (blocked by Access, before the Worker).
 - [ ] A sandbox subscriber with no record is refused.
 - [ ] Subscribing in the sandbox (webhook fires, real verification) makes the buyer `active`.
 - [ ] A failed sandbox payment gives `grace`: the app still loads with `X-Entitlement: grace`.
@@ -109,13 +131,17 @@ Replace `app/index.html` (or the assets in `app/`) with the new build and redepl
 nobody's access resets. Keep the previous build in git to roll back.
 
 ## Open questions for Daniel
-1. **Matching emails.** Customers must log in with the email they use at PayPal, or you link them by hand with
-   `/admin/link` (or I add a self-service link step). Which do you want?
-2. **Terms and notice.** Terms should say access ends on non-payment and at the end of the paid period on
-   cancellation. Suspension and email wording depends on where you sell (the timezone in our notes suggests
-   Australia).
-3. **Plan interval.** Is the monthly price a single monthly plan? The paid-through date is computed from the
-   plan's billing interval, so plans with trials, discounts or changed intervals need a sandbox check.
+1. **Google Pay.** You mentioned Google Pay. Two readings, and I have assumed neither is needed yet:
+   - *Customers paying with Google Pay:* PayPal's Australian subscription pages list PayPal, and cards or bank
+     accounts through the guest flow, but not Google Pay
+     ([PayPal subscriptions](https://www.paypal.com/au/cshelp/article/merchant-subscription-faqs-help289)). Braintree's
+     docs say Google Pay recurring billing depends on how the card is stored
+     ([Braintree Google Pay](https://developer.paypal.com/braintree/articles/guides/payment-methods/google-pay)). I could not
+     confirm Google Pay works for PayPal subscriptions, so confirm with PayPal before promising it. Real Google Pay
+     subscriptions would likely mean a second billing provider, which is a second adapter.
+   - *Logging in with a Google account:* possible in Access, but the Google email must equal the PayPal email.
+   Which did you mean?
+2. **Terms.** Add the draft clauses in `AU_NOTES.md` to your terms of service (a lawyer should check them).
 
 ## Not verified (honest limits)
 - Never run against real PayPal. Field names (`billing_info.failed_payments_count`, `billing_info.last_payment.time`,
