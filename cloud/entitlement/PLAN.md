@@ -14,7 +14,14 @@ cut off or restore one customer at any time. Monthly version upgrades must not r
 | `wrangler.jsonc` | Config: KV binding, assets directory `app/`, `workers_dev` off |
 | `app/index.html` | Placeholder. Replace with each monthly build |
 
-Local checks run: `npm test` (16/16 pass), `npm run check` (wrangler 4.162.0 dry-run builds).
+Local checks run: `npm test` (17/17 pass), `npm run check` (wrangler 4.162.0 dry-run builds), and an
+end-to-end run in the real local runtime (`wrangler dev`, then `npm run e2e`: 19/19 pass).
+
+### Bug found by the end-to-end run (fixed)
+The unit tests use a fake assets binding and passed, but in the real runtime Cloudflare serves a
+static file that exists in `app/` BEFORE the Worker runs. `GET /` returned the app with no login
+and no payment. Fix: `"run_worker_first": true` in `wrangler.jsonc`. A unit test now fails if that
+setting is removed. Lesson: re-run the e2e after the live deploy too (acceptance checks below).
 
 ## Trust model
 - **Identity comes from Cloudflare Access.** Access checks the user and sets

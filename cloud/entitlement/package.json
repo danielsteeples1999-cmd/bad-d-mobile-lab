@@ -6,6 +6,7 @@
   "scripts": {
     "test": "node --test test/entitlement.test.mjs",
     "check": "wrangler deploy --dry-run --outdir .dist",
+    "e2e": "node test/e2e.mjs",
     "dev": "wrangler dev"
   },
   "devDependencies": {

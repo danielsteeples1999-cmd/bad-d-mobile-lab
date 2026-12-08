@@ -192,3 +192,13 @@ test('normaliseEmail rejects junk', () => {
   assert.equal(normaliseEmail(null), null);
   assert.equal(normaliseEmail('a b@c.d'), null);
 });
+
+// Regression guard. In the real runtime, Cloudflare serves a matching static asset BEFORE the Worker runs unless
+// run_worker_first is true, which would hand the app to anyone with no login or payment (found in the e2e run, 8 Dec).
+test('wrangler.jsonc forces the Worker to run before static assets', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const raw = await readFile(new URL('../wrangler.jsonc', import.meta.url), 'utf8');
+  const cfg = JSON.parse(raw.replace(/^\s*\/\/.*$/gm, ''));
+  assert.equal(cfg.assets.run_worker_first, true);
+  assert.equal(cfg.workers_dev, false);
+});
