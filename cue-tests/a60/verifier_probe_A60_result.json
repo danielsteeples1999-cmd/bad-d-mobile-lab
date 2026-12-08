@@ -1,0 +1,116 @@
+{
+  "at": "2026-12-08T07:44:28.852Z",
+  "html": "BAD-D_PROTO_A60.html",
+  "results": [
+    {
+      "id": "V1 early label survives the app finishing the song",
+      "verdict": "OK",
+      "detail": {
+        "buttonOnAfterMs": 1178,
+        "hashWhenButtonOn": null,
+        "keyWhenSaved": "90.00:583535734|v_song_one.wav",
+        "hashReadyAfterMs": null,
+        "keyAfter": "90.00:583535734|v_song_one.wav",
+        "deckTextAfter": "DNA: TRAP · CHAOS",
+        "storedKeys": [
+          "90.00:583535734|v_song_one.wav"
+        ]
+      }
+    },
+    {
+      "id": "V7 Escape closes the sheet",
+      "verdict": "PROBLEM",
+      "detail": {
+        "sheetStillOpenAfterEscape": true
+      }
+    },
+    {
+      "id": "V3 ten styles picked, all kept (or the user is told)",
+      "verdict": "PROBLEM",
+      "detail": {
+        "picked": 10,
+        "kept": 8,
+        "hintShown": "Which styles are in this song? Tap one or more; the first you tap is the main one.",
+        "deckText": "DNA: TRAP + DRILL + BOOM BAP + CLOUD RAP + RAGE + PHONK + DRIFT PHONK + BUSH-GOTHIC · IN BETWEEN"
+      }
+    },
+    {
+      "id": "V5 the same song under a new name keeps its label",
+      "verdict": "PROBLEM",
+      "detail": {
+        "libraryRows": [
+          {
+            "name": "v_song_one.wav 120",
+            "dna": "DNA ✓"
+          },
+          {
+            "name": "v_renamed_copy.wav",
+            "dna": "DNA"
+          },
+          {
+            "name": "v_song_two.wav 120",
+            "dna": "DNA"
+          }
+        ]
+      }
+    },
+    {
+      "id": "V6 70 SWITCH-UP taps 60 ms apart: every tap is a separate, deliberate mark, and nothing is dropped without a word",
+      "verdict": "PROBLEM",
+      "detail": {
+        "taps": 70,
+        "kept": 64,
+        "shownToUser": "DNA: TRAP + DRILL + BOOM BAP + CLOUD RAP + RAGE + PHONK + DRIFT PHONK + BUSH-GOTHIC · IN BETWEEN · 64 switch-ups marked",
+        "closestTwoMarksSec": 0,
+        "note": "the screen only says how many are kept, never that 6 were dropped; marks 0 s apart are duplicates"
+      }
+    },
+    {
+      "id": "V2 storage full: SAVE says so (the label is not silently lost)",
+      "verdict": "PROBLEM",
+      "detail": {
+        "storageReallyFull": true,
+        "filler": {
+          "big": 26,
+          "mid": 8,
+          "small": 33,
+          "tiny": 0
+        },
+        "sheetClosedAsIfSaved": true,
+        "newLabelStored": false,
+        "textThatAppearedAfterSave": "(none)",
+        "deckTextAfter": "DNA: TRAP + DRILL + BOOM BAP + CLOUD RAP + RAGE + PHONK + DRIFT PHONK + BUSH-GOTHIC · IN BETWEEN · 64 switch-ups marked"
+      }
+    },
+    {
+      "id": "V4 customer copy: switches saved as ON by hand still do nothing",
+      "verdict": "OK",
+      "detail": {
+        "settingsKey": "badd_settings_v1",
+        "api": "undefined",
+        "dnaBars": 0,
+        "stored": null,
+        "settingsSavedWithBothOn": true,
+        "savedSettingsAreOn": true
+      }
+    },
+    {
+      "id": "V8 once-a-second repaint stays cheap as the library grows (under 5% of a desktop core; a phone is several times slower)",
+      "verdict": "PROBLEM",
+      "detail": {
+        "cpuShareOfDesktopCoreBySongs": {
+          "songs0": "0.01% (0.5 ms in 6015 ms)",
+          "songs200": "0.4% (24.2 ms in 6019 ms)",
+          "songs500": "2.37% (142.8 ms in 6016 ms)",
+          "songs1000": "4.88% (293.9 ms in 6019 ms)",
+          "songs2000": "20.24% (1227.3 ms in 6063 ms)"
+        }
+      }
+    },
+    {
+      "id": "E page errors during the probe",
+      "verdict": "OK",
+      "detail": []
+    }
+  ]
+}
