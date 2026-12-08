@@ -8,5 +8,12 @@
   "preview_urls": false,
   "kv_namespaces": [{ "binding": "ENTITLEMENTS", "id": "REPLACE_WITH_KV_NAMESPACE_ID" }],
   "assets": { "directory": "./app", "binding": "ASSETS", "run_worker_first": true },
-  "vars": { "ADMIN_EMAILS": "" }
+  "vars": {
+    "ADMIN_EMAILS": "",
+    // SANDBOX by default. For live use https://api-m.paypal.com (a separate PayPal app, client id and webhook id).
+    "PAYPAL_API_BASE": "https://api-m.sandbox.paypal.com",
+    "PAYPAL_CLIENT_ID": "",
+    "PAYPAL_WEBHOOK_ID": ""
+    // PAYPAL_CLIENT_SECRET is a secret: `npx wrangler secret put PAYPAL_CLIENT_SECRET`. Never put it here.
+  }
 }

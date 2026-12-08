@@ -1,22 +1,26 @@
 // BAD-D entitlement gate (NOT deployed).
 //
 // Serves the monthly app build only to customers whose record is `active` or `grace`.
-// Records live in KV, keyed by the customer's email, and are changed by:
-//   - POST /webhook/billing : billing provider events (signed, timestamp-checked);
-//   - POST /admin/status    : manual suspend or restore by an admin (Access-gated).
+// Records live in KV, keyed by the customer's login email, and are changed by:
+//   - POST /webhook/paypal : PayPal subscription webhooks (verified by PayPal's own API);
+//   - POST /admin/status   : manual suspend or restore by an admin (Access-gated), optional hold;
+//   - POST /admin/link     : bind a PayPal subscription id to a login email (when the two differ).
 //
 // Trust model (see PLAN.md):
-//   - Cloudflare Access sits in front of every route and sets
-//     `Cf-Access-Authenticated-User-Email` only after verifying the user. This Worker must never be
-//     reachable without Access, or that header can be forged. Deploy with workers_dev off and an
-//     Access application covering the route.
-//   - No record means DENY (suspended). Unknown, malformed or stale data never grants access.
-//   - The billing webhook and the admin route are the only writers. Both verify before writing.
+//   - Cloudflare Access sits in front of every route and sets `Cf-Access-Authenticated-User-Email`
+//     only after verifying the user. This Worker must never be reachable without Access, or that header
+//     can be forged. Deploy with workers_dev off and an Access application covering the route.
+//   - No record means DENY. Unknown, malformed or stale data never grants access.
+//   - A webhook is only a TRIGGER. The Worker verifies it with PayPal, then reads the subscription's
+//     current status from PayPal and writes that. Payload fields are never trusted for the decision.
+//   - A record is keyed by the PayPal-verified payer email, or by an admin-made link. A subscription
+//     cannot name its own login email (that would let one customer suspend another).
+//   - An admin `hold` stops webhooks from changing a record (a hand suspension sticks).
 
 const STATUSES = new Set(['active', 'grace', 'suspended']);
 const ALLOWED = new Set(['active', 'grace']);
-const WEBHOOK_TOLERANCE_S = 300;
-const enc = new TextEncoder();
+const SUB_ID_RE = /^[A-Za-z0-9-]{3,64}$/;
+const DEFAULT_PAYPAL_API = 'https://api-m.sandbox.paypal.com'; // sandbox unless PAYPAL_API_BASE says live
 
 export default {
   async fetch(request, env) {
@@ -24,8 +28,9 @@ export default {
     const path = url.pathname;
 
     if (path === '/health') return json({ ok: true });
-    if (path === '/webhook/billing' && request.method === 'POST') return billingWebhook(request, env);
+    if (path === '/webhook/paypal' && request.method === 'POST') return paypalWebhook(request, env);
     if (path === '/admin/status' && request.method === 'POST') return adminStatus(request, env);
+    if (path === '/admin/link' && request.method === 'POST') return adminLink(request, env);
 
     // Everything else is the app, and needs an entitlement.
     const email = normaliseEmail(request.headers.get('Cf-Access-Authenticated-User-Email'));
@@ -55,23 +60,29 @@ export async function readRecord(env, email) {
   }
 }
 
-// Writes only if the event is not older than the stored record (stale or replayed events are ignored).
-export async function writeRecord(env, email, status, eventTimeMs, reason) {
+// Webhook writes (`fromAdmin` false) never change a record that has an admin hold.
+// Writes are also ignored if older than the stored record.
+export async function writeRecord(env, email, status, eventTimeMs, reason, { fromAdmin = false, hold = false } = {}) {
   const key = recordKey(email);
   const current = await env.ENTITLEMENTS.get(key);
   if (current) {
     try {
       const prev = JSON.parse(current);
-      if (Number.isFinite(prev.eventTimeMs) && eventTimeMs < prev.eventTimeMs) return { applied: false };
+      if (!fromAdmin && prev.hold === true) return { applied: false, why: 'held' };
+      if (Number.isFinite(prev.eventTimeMs) && eventTimeMs < prev.eventTimeMs) return { applied: false, why: 'stale' };
     } catch { /* overwrite corrupt record */ }
   }
-  const record = { status, eventTimeMs, reason, updatedAt: new Date().toISOString() };
+  const record = { status, eventTimeMs, reason, hold: fromAdmin ? hold : false, updatedAt: new Date().toISOString() };
   await env.ENTITLEMENTS.put(key, JSON.stringify(record));
   return { applied: true, record };
 }
 
 function recordKey(email) {
   return `cust:${email}`;
+}
+
+function linkKey(subId) {
+  return `sub:${subId}`;
 }
 
 export function normaliseEmail(value) {
@@ -81,75 +92,154 @@ export function normaliseEmail(value) {
   return e;
 }
 
-// ---- billing webhook -----------------------------------------------------
+// ---- PayPal ---------------------------------------------------------------
 
-// Provider-neutral event shape: { id, type, created (unix s), data: { email } }.
-// Map real provider events onto this shape in the webhook adapter once the provider is chosen.
-export const EVENT_STATUS = {
-  'invoice.paid': 'active',
-  'invoice.payment_failed': 'grace',
-  'customer.subscription.deleted': 'suspended',
-};
+function apiBase(env) {
+  return (env.PAYPAL_API_BASE || DEFAULT_PAYPAL_API).replace(/\/+$/, '');
+}
 
-async function billingWebhook(request, env) {
-  const body = await request.text();
-  if (body.length > 16384) return json({ error: 'too large' }, 413);
+let tokenCache = { key: '', token: '', exp: 0 };
 
-  const ok = await verifySignature(request.headers.get('X-Signature') || '', body, env.WEBHOOK_SECRET);
-  if (!ok) return json({ error: 'bad signature' }, 401);
+async function paypalToken(env) {
+  const key = `${apiBase(env)}|${env.PAYPAL_CLIENT_ID}`;
+  if (tokenCache.key === key && Date.now() < tokenCache.exp) return tokenCache.token;
+  const res = await fetch(`${apiBase(env)}/v1/oauth2/token`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Basic ${btoa(`${env.PAYPAL_CLIENT_ID}:${env.PAYPAL_CLIENT_SECRET}`)}`,
+      'Content-Type': 'application/x-www-form-urlencoded',
+    },
+    body: 'grant_type=client_credentials',
+  });
+  if (!res.ok) throw new Error(`paypal token ${res.status}`);
+  const data = await res.json();
+  if (!data.access_token) throw new Error('paypal token missing');
+  tokenCache = { key, token: data.access_token, exp: Date.now() + Math.max(60, (data.expires_in || 300) - 60) * 1000 };
+  return data.access_token;
+}
 
+// PayPal has no shared secret: ask PayPal whether this delivery is genuine.
+// The raw body is spliced in as text so its bytes are exactly what PayPal signed.
+export async function verifyWithPaypal(request, rawBody, env) {
+  const h = (n) => request.headers.get(n) || '';
+  const fields = {
+    auth_algo: h('PAYPAL-AUTH-ALGO'),
+    cert_url: h('PAYPAL-CERT-URL'),
+    transmission_id: h('PAYPAL-TRANSMISSION-ID'),
+    transmission_sig: h('PAYPAL-TRANSMISSION-SIG'),
+    transmission_time: h('PAYPAL-TRANSMISSION-TIME'),
+  };
+  if (Object.values(fields).some((v) => !v)) return false;
+  if (!env.PAYPAL_WEBHOOK_ID || !env.PAYPAL_CLIENT_ID || !env.PAYPAL_CLIENT_SECRET) return false;
+  let certHost;
+  try {
+    const u = new URL(fields.cert_url);
+    if (u.protocol !== 'https:') return false;
+    certHost = u.hostname;
+  } catch { return false; }
+  if (!(certHost === 'paypal.com' || certHost.endsWith('.paypal.com'))) return false; // defence in depth
+
+  const token = await paypalToken(env);
+  const body = `{"auth_algo":${JSON.stringify(fields.auth_algo)},"cert_url":${JSON.stringify(fields.cert_url)},"transmission_id":${JSON.stringify(fields.transmission_id)},"transmission_sig":${JSON.stringify(fields.transmission_sig)},"transmission_time":${JSON.stringify(fields.transmission_time)},"webhook_id":${JSON.stringify(env.PAYPAL_WEBHOOK_ID)},"webhook_event":${rawBody}}`;
+  const res = await fetch(`${apiBase(env)}/v1/notifications/verify-webhook-signature`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body,
+  });
+  if (!res.ok) return false;
+  const out = await res.json();
+  return out.verification_status === 'SUCCESS';
+}
+
+// Which subscription does this event concern? (subscription events: resource.id; sale events: billing_agreement_id)
+export function subscriptionIdOf(event) {
+  const r = event && event.resource;
+  if (!r || typeof event.event_type !== 'string') return null;
+  let id = null;
+  if (event.event_type.startsWith('BILLING.SUBSCRIPTION.')) id = r.id;
+  else if (event.event_type === 'PAYMENT.SALE.COMPLETED') id = r.billing_agreement_id;
+  return typeof id === 'string' && SUB_ID_RE.test(id) ? id : null;
+}
+
+// Map a PayPal subscription (read from PayPal, not from the webhook) to an entitlement status.
+export function statusFromSubscription(sub) {
+  switch (sub && sub.status) {
+    case 'ACTIVE': {
+      const failed = Number(sub.billing_info && sub.billing_info.failed_payments_count) || 0;
+      return failed > 0 ? 'grace' : 'active';
+    }
+    case 'SUSPENDED':
+    case 'CANCELLED':
+    case 'EXPIRED':
+      return 'suspended';
+    default:
+      return null; // APPROVAL_PENDING, APPROVED, unknown: change nothing
+  }
+}
+
+async function paypalWebhook(request, env) {
+  const raw = await request.text();
+  if (raw.length > 65536) return json({ error: 'too large' }, 413);
   let event;
-  try { event = JSON.parse(body); } catch { return json({ error: 'bad json' }, 400); }
-  const status = EVENT_STATUS[event.type];
-  if (!status) return json({ ignored: true, type: event.type }, 200);
+  try { event = JSON.parse(raw); } catch { return json({ error: 'bad json' }, 400); }
 
-  const email = normaliseEmail(event.data && event.data.email);
-  if (!email || !Number.isFinite(event.created)) return json({ error: 'bad event' }, 400);
+  let verified = false;
+  try { verified = await verifyWithPaypal(request, raw, env); } catch { return json({ error: 'verification unavailable' }, 503); }
+  if (!verified) return json({ error: 'not verified' }, 401);
 
-  const result = await writeRecord(env, email, status, event.created * 1000, event.type);
-  return json({ applied: result.applied, status: result.applied ? status : undefined }, 200);
+  const subId = subscriptionIdOf(event);
+  if (!subId) return json({ ignored: true, type: event.event_type }, 200);
+
+  let sub;
+  try {
+    const token = await paypalToken(env);
+    const res = await fetch(`${apiBase(env)}/v1/billing/subscriptions/${subId}`, { headers: { Authorization: `Bearer ${token}` } });
+    if (!res.ok) return json({ error: 'subscription lookup failed' }, 502); // PayPal will retry the delivery
+    sub = await res.json();
+  } catch { return json({ error: 'subscription lookup failed' }, 502); }
+
+  const status = statusFromSubscription(sub);
+  if (!status) return json({ ignored: true, subscriptionStatus: sub.status }, 200);
+
+  const linked = await env.ENTITLEMENTS.get(linkKey(subId));
+  const email = normaliseEmail(linked) || normaliseEmail(sub.subscriber && sub.subscriber.email_address);
+  if (!email) return json({ error: 'no customer email on subscription' }, 422);
+
+  const result = await writeRecord(env, email, status, Date.now(), `paypal:${event.event_type}`);
+  return json({ applied: result.applied, why: result.why, status: result.applied ? status : undefined }, 200);
 }
 
-// Header format: t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<body>">
-export async function verifySignature(header, body, secret) {
-  if (!secret) return false;
-  const parts = Object.fromEntries(header.split(',').map((p) => p.split('=')));
-  const t = Number(parts.t);
-  if (!Number.isFinite(t) || !parts.v1) return false;
-  if (Math.abs(Date.now() / 1000 - t) > WEBHOOK_TOLERANCE_S) return false;
-  const expected = await hmacHex(secret, `${t}.${body}`);
-  return timingSafeEqual(expected, parts.v1);
-}
+// ---- admin ---------------------------------------------------------------
 
-async function hmacHex(secret, message) {
-  const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-  const sig = await crypto.subtle.sign('HMAC', key, enc.encode(message));
-  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, '0')).join('');
-}
-
-function timingSafeEqual(a, b) {
-  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  return diff === 0;
-}
-
-// ---- admin switch -------------------------------------------------------
-
-async function adminStatus(request, env) {
+function adminOf(request, env) {
   const admin = normaliseEmail(request.headers.get('Cf-Access-Authenticated-User-Email'));
   const allowed = (env.ADMIN_EMAILS || '').split(',').map((s) => normaliseEmail(s)).filter(Boolean);
-  if (!admin || !allowed.includes(admin)) return json({ error: 'admin only' }, 403);
+  return admin && allowed.includes(admin) ? admin : null;
+}
 
+async function adminStatus(request, env) {
+  const admin = adminOf(request, env);
+  if (!admin) return json({ error: 'admin only' }, 403);
   let body;
   try { body = await request.json(); } catch { return json({ error: 'bad json' }, 400); }
   const email = normaliseEmail(body.email);
   if (!email || !STATUSES.has(body.status)) return json({ error: 'need email and status active|grace|suspended' }, 400);
   const reason = typeof body.reason === 'string' ? body.reason.slice(0, 200) : 'manual';
-
-  // Manual writes are stamped now so they win over older webhook events.
-  const result = await writeRecord(env, email, body.status, Date.now(), `admin:${admin}:${reason}`);
+  const result = await writeRecord(env, email, body.status, Date.now(), `admin:${admin}:${reason}`, { fromAdmin: true, hold: body.hold === true });
   return json({ applied: result.applied, record: result.record }, 200);
+}
+
+async function adminLink(request, env) {
+  const admin = adminOf(request, env);
+  if (!admin) return json({ error: 'admin only' }, 403);
+  let body;
+  try { body = await request.json(); } catch { return json({ error: 'bad json' }, 400); }
+  const email = normaliseEmail(body.email);
+  if (!email || typeof body.subscriptionId !== 'string' || !SUB_ID_RE.test(body.subscriptionId)) {
+    return json({ error: 'need email and subscriptionId' }, 400);
+  }
+  await env.ENTITLEMENTS.put(linkKey(body.subscriptionId), email);
+  return json({ linked: true, subscriptionId: body.subscriptionId, email }, 200);
 }
 
 function json(obj, status = 200) {

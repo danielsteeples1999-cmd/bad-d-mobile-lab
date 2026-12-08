@@ -1,43 +1,114 @@
-// End-to-end check against a running `wrangler dev` (real workerd runtime, local KV, real assets).
-// Usage: wrangler dev --port 8799 --var WEBHOOK_SECRET:e2e-secret --var ADMIN_EMAILS:owner@example.test  then  node test/e2e.mjs
-import { createHmac } from 'node:crypto';
-const BASE = process.env.BASE || 'http://127.0.0.1:8799';
-const SECRET = process.env.WEBHOOK_SECRET || 'e2e-secret';
+// End-to-end check in the REAL local runtime: starts `wrangler dev` (workerd, local KV, real assets) and a fake
+// PayPal HTTP server, then drives the whole flow over HTTP. One command: `npm run e2e`.
+// This is NOT proof against real PayPal. It proves the Worker's behaviour in the real runtime against a
+// PayPal-shaped server. Run the sandbox checks in PLAN.md for the real thing.
+import http from 'node:http';
+import { spawn } from 'node:child_process';
+
+const GATE = 8799;
+const PP = 8801;
+const BASE = `http://127.0.0.1:${GATE}`;
 const ADMIN = 'owner@example.test';
 const email = `e2e-${Date.now()}@example.test`;
+const SUB = `I-E2E${Date.now()}`; // unique per run, because local KV persists between runs
+
+// ---- fake PayPal ----------------------------------------------------------
+const pp = { subscription: null, verdict: 'SUCCESS', verifyBodies: [], calls: [] };
+const ppServer = http.createServer((req, res) => {
+  let body = '';
+  req.on('data', (c) => (body += c));
+  req.on('end', () => {
+    pp.calls.push(`${req.method} ${req.url}`);
+    const send = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
+    if (req.url === '/v1/oauth2/token') return send(200, { access_token: 'fake-token', expires_in: 3600 });
+    if (req.url === '/v1/notifications/verify-webhook-signature') {
+      pp.verifyBodies.push({ auth: req.headers.authorization, body });
+      return send(200, { verification_status: pp.verdict });
+    }
+    if (req.url === `/v1/billing/subscriptions/${SUB}`) return pp.subscription ? send(200, pp.subscription) : send(404, {});
+    return send(404, {});
+  });
+});
+await new Promise((r) => ppServer.listen(PP, '127.0.0.1', r));
+
+// ---- wrangler dev ---------------------------------------------------------
+const wr = spawn('npx', ['wrangler', 'dev', '--port', String(GATE),
+  '--var', `PAYPAL_API_BASE:http://127.0.0.1:${PP}`, '--var', 'PAYPAL_CLIENT_ID:cid', '--var', 'PAYPAL_CLIENT_SECRET:csecret',
+  '--var', 'PAYPAL_WEBHOOK_ID:WH-E2E', '--var', `ADMIN_EMAILS:${ADMIN}`], { detached: true, stdio: 'ignore' });
+const stop = () => { try { process.kill(-wr.pid, 'SIGKILL'); } catch { /* already gone */ } ppServer.close(); };
+process.on('exit', stop);
+let up = false;
+for (let i = 0; i < 60 && !up; i++) {
+  try { up = (await fetch(`${BASE}/health`)).status === 200; } catch { /* not yet */ }
+  if (!up) await new Promise((r) => setTimeout(r, 1000));
+}
+if (!up) { console.log('FAIL  wrangler dev did not start'); stop(); process.exit(1); }
+
+// ---- checks ---------------------------------------------------------------
 let fails = 0;
 const check = (name, ok, extra = '') => { console.log(`${ok ? 'PASS' : 'FAIL'}  ${name} ${extra}`); if (!ok) fails++; };
 const as = (who, init = {}) => ({ ...init, headers: { ...(init.headers || {}), ...(who ? { 'Cf-Access-Authenticated-User-Email': who } : {}) } });
-const sign = (body, t = Math.floor(Date.now() / 1000)) => `t=${t},v1=${createHmac('sha256', SECRET).update(`${t}.${body}`).digest('hex')}`;
-const hook = (type, created) => {
-  const body = JSON.stringify({ id: `evt_${type}_${created}`, type, created, data: { email } });
-  return fetch(`${BASE}/webhook/billing`, { method: 'POST', headers: { 'X-Signature': sign(body) }, body });
-};
-const admin = (payload, who = ADMIN) => fetch(`${BASE}/admin/status`, as(who, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }));
+const sub = (status, failed = 0, who = email) => ({ status, subscriber: { email_address: who }, billing_info: { failed_payments_count: failed } });
+const PPH = { 'PAYPAL-AUTH-ALGO': 'SHA256withRSA', 'PAYPAL-CERT-URL': 'https://api.sandbox.paypal.com/v1/notifications/certs/C1', 'PAYPAL-TRANSMISSION-ID': 't1', 'PAYPAL-TRANSMISSION-SIG': 's1', 'PAYPAL-TRANSMISSION-TIME': '2026-12-08T01:00:00Z' };
+const hook = (type, resource, headers = PPH, raw) => fetch(`${BASE}/webhook/paypal`, { method: 'POST', headers, body: raw ?? JSON.stringify({ id: 'WH-EVT', event_type: type, resource }) });
+const admin = (path, payload, who = ADMIN) => fetch(`${BASE}${path}`, as(who, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }));
+const gate = async (who = email, path = '/') => fetch(`${BASE}${path}`, as(who));
 
-const now = Math.floor(Date.now() / 1000);
 check('health', (await fetch(`${BASE}/health`)).status === 200);
-check('no identity -> 401', (await fetch(`${BASE}/`)).status === 401);
-check('no record -> 403', (await fetch(`${BASE}/`, as(email))).status === 403);
-check('webhook bad signature -> 401', (await fetch(`${BASE}/webhook/billing`, { method: 'POST', headers: { 'X-Signature': 't=1,v1=00' }, body: '{}' })).status === 401);
-check('paid -> 200', (await hook('invoice.paid', now - 30)).status === 200);
-let r = await fetch(`${BASE}/`, as(email));
+check('no identity -> 401', (await gate(null)).status === 401);
+check('no record -> 403', (await gate()).status === 403);
+
+pp.verdict = 'FAILURE';
+check('webhook PayPal-rejected -> 401', (await hook('BILLING.SUBSCRIPTION.ACTIVATED', { id: SUB })).status === 401);
+pp.verdict = 'SUCCESS';
+check('webhook with no PayPal headers -> 401', (await hook('BILLING.SUBSCRIPTION.ACTIVATED', { id: SUB }, {})).status === 401);
+check('still no access after rejected hooks', (await gate()).status === 403);
+
+pp.subscription = sub('ACTIVE');
+const raw = '{ "id":"WH-EVT" ,"event_type":"BILLING.SUBSCRIPTION.ACTIVATED","resource":{"id":"' + SUB + '","amount":1.10} }';
+check('activated -> 200', (await hook('', {}, PPH, raw)).status === 200);
+const verify = pp.verifyBodies.at(-1);
+check('PayPal got the raw body byte-for-byte (real runtime)', verify.body.includes(`"webhook_event":${raw}`));
+check('PayPal got a bearer token and our webhook id', verify.auth === 'Bearer fake-token' && JSON.parse(verify.body).webhook_id === 'WH-E2E');
+let r = await gate();
 const page = await r.text();
 check('active -> app served', r.status === 200 && page.includes('BAD-D'), `status=${r.status}`);
 check('app is no-store', /no-store/.test(r.headers.get('cache-control') || ''), r.headers.get('cache-control'));
-check('payment failed -> 200', (await hook('invoice.payment_failed', now - 20)).status === 200);
-r = await fetch(`${BASE}/`, as(email));
+
+pp.subscription = sub('ACTIVE', 1);
+check('payment failed -> 200', (await hook('BILLING.SUBSCRIPTION.PAYMENT.FAILED', { id: SUB })).status === 200);
+r = await gate();
 check('grace -> served with header', r.status === 200 && r.headers.get('x-entitlement') === 'grace');
-check('cancel -> 200', (await hook('customer.subscription.deleted', now - 10)).status === 200);
-check('suspended -> 403', (await fetch(`${BASE}/`, as(email))).status === 403);
-const late = await (await hook('invoice.paid', now - 100)).json();
-check('late paid event ignored', late.applied === false);
-check('still suspended after late event', (await fetch(`${BASE}/`, as(email))).status === 403);
-check('non-admin refused', (await admin({ email, status: 'active' }, 'rando@example.test')).status === 403);
-check('admin restore -> 200', (await admin({ email, status: 'active', reason: 'e2e' })).status === 200);
-check('restored -> served', (await fetch(`${BASE}/`, as(email))).status === 200);
-check('admin suspend -> 200', (await admin({ email, status: 'suspended' })).status === 200);
-check('suspended again -> 403', (await fetch(`${BASE}/`, as(email))).status === 403);
-check('other path also gated', (await fetch(`${BASE}/anything.js`, as(email))).status === 403);
+
+pp.subscription = sub('CANCELLED');
+check('cancelled -> 200', (await hook('BILLING.SUBSCRIPTION.CANCELLED', { id: SUB })).status === 200);
+check('suspended -> 403', (await gate()).status === 403);
+check('other path also gated (suspended)', (await gate(email, '/anything.js')).status === 403);
+
+pp.subscription = null;
+check('PayPal lookup fails -> 502 (PayPal would retry)', (await hook('BILLING.SUBSCRIPTION.ACTIVATED', { id: SUB })).status === 502);
+check('still suspended after failed lookup', (await gate()).status === 403);
+
+pp.subscription = sub('ACTIVE');
+check('PayPal activates again -> 200', (await hook('BILLING.SUBSCRIPTION.ACTIVATED', { id: SUB })).status === 200);
+check('reactivated -> served', (await gate()).status === 200);
+
+check('non-admin refused', (await admin('/admin/status', { email, status: 'suspended' }, 'rando@example.test')).status === 403);
+check('admin suspend with hold -> 200', (await admin('/admin/status', { email, status: 'suspended', hold: true, reason: 'e2e' })).status === 200);
+check('held suspension -> 403', (await gate()).status === 403);
+const held = await (await hook('BILLING.SUBSCRIPTION.ACTIVATED', { id: SUB })).json();
+check('PayPal "active" does not undo a held suspension', held.applied === false && held.why === 'held');
+check('still 403 after PayPal event', (await gate()).status === 403);
+check('admin release hold -> 200', (await admin('/admin/status', { email, status: 'suspended', hold: false })).status === 200);
+check('webhook can restore after release', (await (await hook('BILLING.SUBSCRIPTION.ACTIVATED', { id: SUB })).json()).applied === true);
+check('restored -> served', (await gate()).status === 200);
+
+const other = `login-${Date.now()}@example.test`;
+check('admin link -> 200', (await admin('/admin/link', { email: other, subscriptionId: SUB })).status === 200);
+pp.subscription = sub('ACTIVE', 0, 'paypal-name@example.test');
+await hook('BILLING.SUBSCRIPTION.ACTIVATED', { id: SUB });
+check('linked login email gets access', (await gate(other)).status === 200);
+
 console.log(fails ? `\n${fails} FAILED` : '\nALL PASS');
+stop();
 process.exit(fails ? 1 : 0);
