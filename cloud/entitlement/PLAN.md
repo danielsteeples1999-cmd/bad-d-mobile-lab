@@ -10,12 +10,12 @@ restore one customer at any time. Monthly version upgrades must not reset anyone
 | File | Purpose |
 |---|---|
 | `src/index.js` | The Worker: gate, PayPal webhook, admin status, admin link |
-| `test/entitlement.test.mjs` | 52 unit tests (KV, assets, PayPal and Stripe faked) |
-| `test/e2e.mjs` | 50 checks in the REAL local runtime (`wrangler dev`) against fake PayPal and Stripe servers |
+| `test/entitlement.test.mjs` | 70 unit tests (KV, assets, PayPal, Stripe and Cloudflare's keys faked) |
+| `test/e2e.mjs` | 60 checks in the REAL local runtime (`wrangler dev`), with real signed Access tokens, against fake PayPal, Stripe and Cloudflare-keys servers |
 | `wrangler.jsonc` | KV binding, assets in `app/`, `workers_dev` off, PayPal settings (sandbox by default) |
 | `app/index.html` | Placeholder. Replace with each monthly build |
 
-Run: `npm test` (52/52), `npm run e2e` (50/50), `npm run check` (wrangler 4.162.0 dry-run build).
+Run: `npm test` (70/70), `npm run e2e` (60/60), `npm run check` (wrangler 4.162.0 dry-run build).
 
 The e2e run found a real bug the unit tests missed: Cloudflare serves a file that exists in `app/` BEFORE the
 Worker runs, so `GET /` gave the app to anyone. Fixed with `run_worker_first: true`. Tests were checked to
@@ -69,9 +69,20 @@ expired, and others) and `PAYMENT.SALE.COMPLETED` (renewals). Everything else is
    type their own email at checkout, so it must match the email they will log in with; otherwise link by hand.)
 
 ## Trust model
-- **Identity comes from Cloudflare Access** via `Cf-Access-Authenticated-User-Email`. That header is only
-  trustworthy if the Worker is unreachable without Access: `workers_dev` is off and an Access application
-  must cover the route. Check this after deploy.
+- **Identity is the signed Cloudflare Access token, verified by the Worker itself** (`Cf-Access-Jwt-Assertion`).
+  The Worker checks: RS256 only (the token's own `alg` is never trusted), the signature against the keys
+  published at `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs` (fetched from the configured team
+  domain only, cached 10 minutes, refetched for an unknown key id at most every 30 seconds), the issuer, the
+  audience (a different Access application for customers and for admin), expiry and not-before (30 s skew),
+  and that it carries a user email. A plain `Cf-Access-Authenticated-User-Email` header is never trusted once
+  `ACCESS_TEAM_DOMAIN` is set, so even a request that bypasses Access, or a mistaken Access policy, cannot
+  forge an identity. See
+  [Cloudflare: validate JWTs](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/).
+- **Fails closed.** With `ACCESS_TEAM_DOMAIN` unset, or set without the matching audience, the Worker answers
+  503 to everything. If Cloudflare's keys can't be fetched on a cold start it answers 503. The test-only switches
+  (`ALLOW_UNVERIFIED_ACCESS_HEADER`, `ACCESS_CERTS_URL`) are not in `wrangler.jsonc` and a test fails if they are added.
+- **Admin routes need the admin Access application's audience as well as an email on `ADMIN_EMAILS`.** A customer's
+  token (wrong audience) cannot be used on `/admin`, even from an admin's own account.
 - **Deny by default.** No record, a corrupt record or an unknown status means no access.
 - **Writers are the verified PayPal webhook and the admin routes only.**
 - **Customers' PayPal email must match their login email**, or an admin must link them.

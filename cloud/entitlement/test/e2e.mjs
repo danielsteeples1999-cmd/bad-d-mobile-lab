@@ -4,11 +4,15 @@
 // PayPal-shaped server. Run the sandbox checks in PLAN.md for the real thing.
 import http from 'node:http';
 import { spawn } from 'node:child_process';
-import { createHmac } from 'node:crypto';
+import { createHmac, generateKeyPairSync, sign as nodeSign } from 'node:crypto';
 
 const GATE = 8799;
 const PP = 8801;
 const ST = 8802;
+const CERTS = 8803;
+const TEAM = 'e2e.cloudflareaccess.com';
+const APP_AUD = 'aud-e2e-app';
+const ADMIN_AUD = 'aud-e2e-admin';
 const WHSEC = 'whsec_e2e';
 const BASE = `http://127.0.0.1:${GATE}`;
 const ADMIN = 'owner@example.test';
@@ -35,6 +39,23 @@ const ppServer = http.createServer((req, res) => {
 });
 await new Promise((r) => ppServer.listen(PP, '127.0.0.1', r));
 
+// ---- fake Cloudflare Access: a real RSA key and the keys endpoint -----------
+const KEY = generateKeyPairSync('rsa', { modulusLength: 2048 });
+const OTHER = generateKeyPairSync('rsa', { modulusLength: 2048 });
+const b64u = (b) => Buffer.from(b).toString('base64url');
+const certsServer = http.createServer((req, res) => {
+  res.writeHead(200, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({ keys: [{ ...KEY.publicKey.export({ format: 'jwk' }), kid: 'k1', alg: 'RS256', use: 'sig' }], public_certs: [] }));
+});
+await new Promise((r) => certsServer.listen(CERTS, '127.0.0.1', r));
+function mint(email, aud = APP_AUD, { pair = KEY, exp, alg = 'RS256', iss = `https://${TEAM}` } = {}) {
+  const h = b64u(JSON.stringify({ alg, kid: 'k1', typ: 'JWT' }));
+  const now = Math.floor(Date.now() / 1000);
+  const p = b64u(JSON.stringify({ aud: [aud], iss, iat: now, exp: exp ?? now + 3600, email, sub: 'u1', type: 'app' }));
+  if (alg === 'none') return `${h}.${p}.`;
+  return `${h}.${p}.${b64u(nodeSign('sha256', Buffer.from(`${h}.${p}`), pair.privateKey))}`;
+}
+
 // ---- fake Stripe ----------------------------------------------------------
 const st = { subscription: null, calls: [] };
 const stServer = http.createServer((req, res) => {
@@ -48,8 +69,10 @@ await new Promise((r) => stServer.listen(ST, '127.0.0.1', r));
 const wr = spawn('npx', ['wrangler', 'dev', '--port', String(GATE),
   '--var', `PAYPAL_API_BASE:http://127.0.0.1:${PP}`, '--var', 'PAYPAL_CLIENT_ID:cid', '--var', 'PAYPAL_CLIENT_SECRET:csecret',
   '--var', 'PAYPAL_WEBHOOK_ID:WH-E2E', '--var', `ADMIN_EMAILS:${ADMIN}`,
+  '--var', `ACCESS_TEAM_DOMAIN:${TEAM}`, '--var', `ACCESS_APP_AUD:${APP_AUD}`, '--var', `ACCESS_ADMIN_AUD:${ADMIN_AUD}`,
+  '--var', `ACCESS_CERTS_URL:http://127.0.0.1:${CERTS}/certs`,
   '--var', `STRIPE_API_BASE:http://127.0.0.1:${ST}`, '--var', 'STRIPE_API_KEY:rk_e2e', '--var', `STRIPE_WEBHOOK_SECRET:${WHSEC}`], { detached: true, stdio: 'ignore' });
-const stop = () => { try { process.kill(-wr.pid, 'SIGKILL'); } catch { /* already gone */ } ppServer.close(); stServer.close(); };
+const stop = () => { try { process.kill(-wr.pid, 'SIGKILL'); } catch { /* already gone */ } ppServer.close(); stServer.close(); certsServer.close(); };
 process.on('exit', stop);
 let up = false;
 for (let i = 0; i < 60 && !up; i++) {
@@ -61,16 +84,31 @@ if (!up) { console.log('FAIL  wrangler dev did not start'); stop(); process.exit
 // ---- checks ---------------------------------------------------------------
 let fails = 0;
 const check = (name, ok, extra = '') => { console.log(`${ok ? 'PASS' : 'FAIL'}  ${name} ${extra}`); if (!ok) fails++; };
-const as = (who, init = {}) => ({ ...init, headers: { ...(init.headers || {}), ...(who ? { 'Cf-Access-Authenticated-User-Email': who } : {}) } });
+// Every request carries a real signed Access token (the Worker verifies it in the real runtime).
+const as = (who, init = {}, aud = APP_AUD) => ({ ...init, headers: { ...(init.headers || {}), ...(who ? { 'Cf-Access-Jwt-Assertion': mint(who, aud) } : {}) } });
 const DAY = 86400000;
 const sub = (status, failed = 0, who = email, paidDaysAgo = 3) => ({ status, plan_id: 'P-E2EMONTHLY', subscriber: { email_address: who }, billing_info: { failed_payments_count: failed, last_payment: { time: new Date(Date.now() - paidDaysAgo * DAY).toISOString() } } });
 const PPH = { 'PAYPAL-AUTH-ALGO': 'SHA256withRSA', 'PAYPAL-CERT-URL': 'https://api.sandbox.paypal.com/v1/notifications/certs/C1', 'PAYPAL-TRANSMISSION-ID': 't1', 'PAYPAL-TRANSMISSION-SIG': 's1', 'PAYPAL-TRANSMISSION-TIME': '2026-12-08T01:00:00Z' };
 const hook = (type, resource, headers = PPH, raw) => fetch(`${BASE}/webhook/paypal`, { method: 'POST', headers, body: raw ?? JSON.stringify({ id: 'WH-EVT', event_type: type, resource }) });
-const admin = (path, payload, who = ADMIN) => fetch(`${BASE}${path}`, as(who, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }));
+const admin = (path, payload, who = ADMIN) => fetch(`${BASE}${path}`, as(who, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }, ADMIN_AUD));
 const gate = async (who = email, path = '/') => fetch(`${BASE}${path}`, as(who));
 
 check('health', (await fetch(`${BASE}/health`)).status === 200);
 check('no identity -> 401', (await gate(null)).status === 401);
+// The Access lock itself, in the real runtime:
+{ const user = `lock-${Date.now()}@example.test`;
+  await admin('/admin/status', { email: user, status: 'active', reason: 'lock test' });
+  const get = (headers, path = '/') => fetch(`${BASE}${path}`, { headers });
+  check('lock: a valid signed token is served', (await get({ 'Cf-Access-Jwt-Assertion': mint(user) })).status === 200);
+  check('lock: FORGED plain email header -> 401', (await get({ 'Cf-Access-Authenticated-User-Email': user })).status === 401);
+  check('lock: forged header beside a token for someone else changes nothing', (await get({ 'Cf-Access-Jwt-Assertion': mint('nobody@example.test'), 'Cf-Access-Authenticated-User-Email': user })).status === 403);
+  check('lock: token signed by a different key -> 401', (await get({ 'Cf-Access-Jwt-Assertion': mint(user, APP_AUD, { pair: OTHER }) })).status === 401);
+  check('lock: expired token -> 401', (await get({ 'Cf-Access-Jwt-Assertion': mint(user, APP_AUD, { exp: Math.floor(Date.now() / 1000) - 3600 }) })).status === 401);
+  check('lock: wrong audience (admin token on the app) -> 401', (await get({ 'Cf-Access-Jwt-Assertion': mint(user, ADMIN_AUD) })).status === 401);
+  check('lock: wrong issuer -> 401', (await get({ 'Cf-Access-Jwt-Assertion': mint(user, APP_AUD, { iss: 'https://evil.cloudflareaccess.com' }) })).status === 401);
+  check('lock: alg none -> 401', (await get({ 'Cf-Access-Jwt-Assertion': mint(user, APP_AUD, { alg: 'none' }) })).status === 401);
+  check('lock: app token on the admin route -> 401', (await fetch(`${BASE}/admin/status`, { method: 'POST', headers: { 'Cf-Access-Jwt-Assertion': mint(ADMIN, APP_AUD), 'Content-Type': 'application/json' }, body: JSON.stringify({ email: user, status: 'suspended' }) })).status === 401);
+  check('lock: still active after all those attempts', (await get({ 'Cf-Access-Jwt-Assertion': mint(user) })).status === 200); }
 check('no record -> 403', (await gate()).status === 403);
 
 pp.verdict = 'FAILURE';

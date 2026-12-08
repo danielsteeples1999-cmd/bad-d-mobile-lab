@@ -8,9 +8,12 @@
 //   - POST /admin/link     : bind a PayPal subscription id to a login email (when the two differ).
 //
 // Trust model (see PLAN.md):
-//   - Cloudflare Access sits in front of every route and sets `Cf-Access-Authenticated-User-Email`
-//     only after verifying the user. This Worker must never be reachable without Access, or that header
-//     can be forged. Deploy with workers_dev off and an Access application covering the route.
+//   - Identity is the signed Cloudflare Access token (`Cf-Access-Jwt-Assertion`), verified here: RS256 only,
+//     signature against the team's published keys, issuer, audience (a different Access application per scope),
+//     expiry and not-before. Plain headers are NEVER trusted when ACCESS_TEAM_DOMAIN is set, so a request that
+//     bypasses Access, or a misconfigured Access policy, cannot forge an identity.
+//   - With no ACCESS_TEAM_DOMAIN the Worker refuses everything (503), except in local tests where
+//     ALLOW_UNVERIFIED_ACCESS_HEADER=1 reads the plain header. That flag must never be set in wrangler.jsonc.
 //   - No record means DENY. Unknown, malformed or stale data never grants access.
 //   - A webhook is only a TRIGGER. The Worker verifies it with PayPal, then reads the subscription's
 //     current status from PayPal and writes that. Payload fields are never trusted for the decision.
@@ -37,9 +40,10 @@ export default {
     if (path === '/admin/status' && request.method === 'POST') return adminStatus(request, env);
     if (path === '/admin/link' && request.method === 'POST') return adminLink(request, env);
 
-    // Everything else is the app, and needs an entitlement.
-    const email = normaliseEmail(request.headers.get('Cf-Access-Authenticated-User-Email'));
-    if (!email) return json({ error: 'sign in required' }, 401);
+    // Everything else is the app, and needs a verified identity and an entitlement.
+    const id = await identityOf(request, env, 'app');
+    if (!id.email) return json({ error: id.status === 503 ? 'identity unavailable' : 'sign in required' }, id.status);
+    const email = id.email;
 
     const record = await readRecord(env, email);
     if (!allowsAccess(record)) return json({ error: 'access not active' }, 403);
@@ -51,6 +55,104 @@ export default {
     return out;
   },
 };
+
+// ---- Cloudflare Access identity ---------------------------------------------
+
+const KEY_TTL_MS = 10 * 60 * 1000; // how long fetched keys are used
+const KEY_REFETCH_MIN_MS = 30 * 1000; // an unknown key id may trigger a refetch at most this often (rotation, without a fetch storm)
+const LEEWAY_S = 30; // clock skew allowed on exp and nbf
+const dec = new TextDecoder();
+let keyCache = { url: '', keys: new Map(), fetchedAt: 0 };
+
+export function resetAccessKeyCache() {
+  keyCache = { url: '', keys: new Map(), fetchedAt: 0 };
+}
+
+function b64urlToBytes(str) {
+  if (typeof str !== 'string' || !/^[A-Za-z0-9_-]*$/.test(str)) throw new Error('bad base64url');
+  const b64 = str.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (str.length % 4)) % 4);
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+const b64urlToJson = (str) => JSON.parse(dec.decode(b64urlToBytes(str)));
+
+// The keys come ONLY from our configured team domain, never from an address named inside a token.
+function certsUrl(env) {
+  return env.ACCESS_CERTS_URL || `https://${env.ACCESS_TEAM_DOMAIN}/cdn-cgi/access/certs`; // ACCESS_CERTS_URL is for local tests only
+}
+
+async function loadKeys(env, nowMs, force) {
+  const url = certsUrl(env);
+  if (!force && keyCache.url === url && nowMs - keyCache.fetchedAt < KEY_TTL_MS) return keyCache.keys;
+  try {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`certs ${res.status}`);
+    const data = await res.json();
+    const keys = new Map();
+    for (const k of data.keys || []) {
+      if (k.kty !== 'RSA' || typeof k.kid !== 'string' || (k.alg && k.alg !== 'RS256') || (k.use && k.use !== 'sig')) continue;
+      keys.set(k.kid, await crypto.subtle.importKey('jwk', { kty: 'RSA', n: k.n, e: k.e, alg: 'RS256', ext: true }, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']));
+    }
+    keyCache = { url, keys, fetchedAt: nowMs };
+    return keys;
+  } catch (err) {
+    if (keyCache.url === url && keyCache.keys.size) return keyCache.keys; // keep serving on stale keys if Cloudflare is briefly unreachable
+    throw err;
+  }
+}
+
+const bad = (status = 401) => ({ ok: false, status });
+
+// Verify an Access token for ONE application (aud). Returns { ok: true, email } or { ok: false, status }.
+export async function verifyAccessJwt(token, env, aud, nowMs = Date.now()) {
+  if (typeof token !== 'string' || token.length === 0 || token.length > 8192 || !aud || !env.ACCESS_TEAM_DOMAIN) return bad();
+  const parts = token.split('.');
+  if (parts.length !== 3) return bad();
+  let header;
+  let payload;
+  try { header = b64urlToJson(parts[0]); payload = b64urlToJson(parts[1]); } catch { return bad(); }
+  if (!header || header.alg !== 'RS256' || typeof header.kid !== 'string' || !payload || typeof payload !== 'object') return bad(); // never trust the token's own alg
+
+  let keys;
+  try {
+    keys = await loadKeys(env, nowMs, false);
+    if (!keys.has(header.kid) && nowMs - keyCache.fetchedAt >= KEY_REFETCH_MIN_MS) keys = await loadKeys(env, nowMs, true);
+  } catch { return bad(503); }
+  const key = keys.get(header.kid);
+  if (!key) return bad();
+
+  let sig;
+  try { sig = b64urlToBytes(parts[2]); } catch { return bad(); }
+  if (!(await crypto.subtle.verify('RSASSA-PKCS1-v1_5', key, sig, enc.encode(`${parts[0]}.${parts[1]}`)))) return bad();
+
+  const nowS = nowMs / 1000;
+  if (!Number.isFinite(payload.exp) || payload.exp + LEEWAY_S < nowS) return bad();
+  if (payload.nbf !== undefined && !(Number.isFinite(payload.nbf) && payload.nbf - LEEWAY_S <= nowS)) return bad();
+  if (payload.iss !== `https://${env.ACCESS_TEAM_DOMAIN}`) return bad();
+  const auds = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
+  if (!auds.includes(aud)) return bad();
+  const email = normaliseEmail(payload.email);
+  if (!email) return bad(); // service tokens and anything without a user email are not customers
+  return { ok: true, email };
+}
+
+// scope 'app' = customers (one Access application), 'admin' = the admin routes (a different Access application).
+async function identityOf(request, env, scope) {
+  if (env.ACCESS_TEAM_DOMAIN) {
+    const aud = scope === 'admin' ? env.ACCESS_ADMIN_AUD : env.ACCESS_APP_AUD;
+    if (!aud) return { status: 503 }; // half-configured: refuse rather than guess
+    const r = await verifyAccessJwt(request.headers.get('Cf-Access-Jwt-Assertion'), env, aud);
+    return r.ok ? { email: r.email } : { status: r.status };
+  }
+  if (env.ALLOW_UNVERIFIED_ACCESS_HEADER === '1') { // local tests only
+    const email = normaliseEmail(request.headers.get('Cf-Access-Authenticated-User-Email'));
+    return email ? { email } : { status: 401 };
+  }
+  return { status: 503 }; // not configured: refuse everything
+}
 
 // ---- records -------------------------------------------------------------
 
@@ -388,15 +490,19 @@ async function stripeWebhook(request, env) {
 
 // ---- admin ---------------------------------------------------------------
 
-function adminOf(request, env) {
-  const admin = normaliseEmail(request.headers.get('Cf-Access-Authenticated-User-Email'));
+// Admin routes need an identity verified against the ADMIN Access application, and an email on ADMIN_EMAILS.
+async function adminOf(request, env) {
+  const id = await identityOf(request, env, 'admin');
+  if (!id.email) return { response: json({ error: id.status === 503 ? 'identity unavailable' : 'sign in required' }, id.status) };
   const allowed = (env.ADMIN_EMAILS || '').split(',').map((s) => normaliseEmail(s)).filter(Boolean);
-  return admin && allowed.includes(admin) ? admin : null;
+  if (!allowed.includes(id.email)) return { response: json({ error: 'admin only' }, 403) };
+  return { admin: id.email };
 }
 
 async function adminStatus(request, env) {
-  const admin = adminOf(request, env);
-  if (!admin) return json({ error: 'admin only' }, 403);
+  const who = await adminOf(request, env);
+  if (who.response) return who.response;
+  const admin = who.admin;
   let body;
   try { body = await request.json(); } catch { return json({ error: 'bad json' }, 400); }
   const email = normaliseEmail(body.email);
@@ -407,8 +513,9 @@ async function adminStatus(request, env) {
 }
 
 async function adminLink(request, env) {
-  const admin = adminOf(request, env);
-  if (!admin) return json({ error: 'admin only' }, 403);
+  const who = await adminOf(request, env);
+  if (who.response) return who.response;
+  const admin = who.admin;
   let body;
   try { body = await request.json(); } catch { return json({ error: 'bad json' }, 400); }
   const email = normaliseEmail(body.email);

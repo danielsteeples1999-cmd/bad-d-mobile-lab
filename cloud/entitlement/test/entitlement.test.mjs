@@ -2,10 +2,42 @@
 // Real-runtime behaviour is covered separately by test/e2e.mjs against `wrangler dev`.
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
-import worker, { normaliseEmail, subscriptionIdOf, statusFromSubscription, addInterval, allowsAccess, verifyStripeSignature, stripeSubscriptionIdOf, stripeEntitlement } from '../src/index.js';
+import { createHmac, generateKeyPairSync, sign as nodeSign } from 'node:crypto';
+import worker, { normaliseEmail, subscriptionIdOf, statusFromSubscription, addInterval, allowsAccess, verifyStripeSignature, stripeSubscriptionIdOf, stripeEntitlement, verifyAccessJwt, resetAccessKeyCache } from '../src/index.js';
 
 const ADMIN = 'owner@example.test';
+
+// ---- Cloudflare Access token fixtures: a real RSA key, a JWKS the fake Cloudflare serves, and a token minter ----
+const TEAM = 'team.cloudflareaccess.com';
+const APP_AUD = 'aud-app-1111';
+const ADMIN_AUD = 'aud-admin-2222';
+const KEY = generateKeyPairSync('rsa', { modulusLength: 2048 });
+const OTHER_KEY = generateKeyPairSync('rsa', { modulusLength: 2048 });
+const jwkOf = (pair, kid) => ({ ...pair.publicKey.export({ format: 'jwk' }), kid, alg: 'RS256', use: 'sig' });
+const b64u = (buf) => Buffer.from(buf).toString('base64url');
+function mint({ email = 'cust@example.test', aud = APP_AUD, iss = `https://${TEAM}`, exp, nbf, kid = 'k1', alg = 'RS256', pair = KEY, omitEmail = false, now = Date.now() } = {}) {
+  const h = b64u(JSON.stringify({ alg, kid, typ: 'JWT' }));
+  const claims = { aud: Array.isArray(aud) ? aud : [aud], iss, iat: Math.floor(now / 1000), exp: exp ?? Math.floor(now / 1000) + 3600, sub: 'user-1', type: 'app' };
+  if (!omitEmail) claims.email = email;
+  if (nbf !== undefined) claims.nbf = nbf;
+  const p = b64u(JSON.stringify(claims));
+  if (alg === 'none') return `${h}.${p}.`;
+  if (alg === 'HS256') return `${h}.${p}.${b64u(createHmac('sha256', 'any-secret').update(`${h}.${p}`).digest())}`;
+  return `${h}.${p}.${b64u(nodeSign('sha256', Buffer.from(`${h}.${p}`), pair.privateKey))}`;
+}
+function jwtEnv() {
+  const env = fakeEnv();
+  delete env.ALLOW_UNVERIFIED_ACCESS_HEADER;
+  env.ACCESS_TEAM_DOMAIN = TEAM;
+  env.ACCESS_APP_AUD = APP_AUD;
+  env.ACCESS_ADMIN_AUD = ADMIN_AUD;
+  return env;
+}
+const jwtReq = (token, path = '/', extraHeaders = {}) => new Request(`https://gate.example.test${path}`, { headers: { ...(token ? { 'Cf-Access-Jwt-Assertion': token } : {}), ...extraHeaders } });
+const jwtAdminReq = (token, payload, path = '/admin/status') => new Request(`https://gate.example.test${path}`, {
+  method: 'POST', headers: { 'Cf-Access-Jwt-Assertion': token, 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+});
+let access;
 const realFetch = globalThis.fetch;
 
 function fakeEnv() {
@@ -18,6 +50,7 @@ function fakeEnv() {
     },
     ASSETS: { async fetch() { return new Response('<app build>', { status: 200, headers: { 'Content-Type': 'text/html' } }); } },
     ADMIN_EMAILS: ADMIN,
+    ALLOW_UNVERIFIED_ACCESS_HEADER: '1', // local tests only; the JWT tests below remove it
     PAYPAL_API_BASE: 'https://paypal.fake',
     PAYPAL_CLIENT_ID: 'cid',
     PAYPAL_CLIENT_SECRET: 'csecret',
@@ -32,10 +65,18 @@ function fakeEnv() {
 let paypal;
 let stripe;
 beforeEach(() => {
+  resetAccessKeyCache();
+  access = { keys: [jwkOf(KEY, 'k1')], status: 200, calls: 0 };
   stripe = { subscriptions: {}, calls: [], status: 200 };
   paypal = { verdict: 'SUCCESS', subscriptions: {}, plans: {}, calls: [], tokenStatus: 200, subStatus: 200, planStatus: 200 };
   globalThis.fetch = async (url, init = {}) => {
     const u = new URL(url);
+    if (u.host === TEAM) {
+      access.calls++;
+      return access.status === 200 && u.pathname === '/cdn-cgi/access/certs'
+        ? new Response(JSON.stringify({ keys: access.keys, public_certs: [] }), { status: 200 })
+        : new Response('{}', { status: access.status === 200 ? 404 : access.status });
+    }
     if (u.host === 'stripe.fake') {
       stripe.calls.push({ path: u.pathname, search: u.search, auth: init.headers && init.headers.Authorization });
       const sm = u.pathname.match(/^\/v1\/subscriptions\/([^/]+)$/);
@@ -427,7 +468,8 @@ test('stripe signature: rotation (second v1 valid), v0 ignored, and exact format
   const good = createHmac('sha256', WHSEC).update(`${t}.${raw}`).digest('hex');
   assert.equal(await verifyStripeSignature(`t=${t},v1=deadbeef,v1=${good}`, raw, WHSEC), true);
   assert.equal(await verifyStripeSignature(`t=${t},v0=${good}`, raw, WHSEC), false); // v0 is never accepted
-  assert.equal(await verifyStripeSignature(`t=${t},v1=${good.slice(0, -1)}0`, raw, WHSEC), false);
+  const flipped = good.slice(0, -1) + (good.endsWith('0') ? '1' : '0'); // always a different last character
+  assert.equal(await verifyStripeSignature(`t=${t},v1=${flipped}`, raw, WHSEC), false);
   assert.equal(await verifyStripeSignature(`t=${t},v1=${good}`, raw + ' ', WHSEC), false); // one byte off
   assert.equal(await verifyStripeSignature(`t=abc,v1=${good}`, raw, WHSEC), false);
 });
@@ -671,4 +713,176 @@ test('wrangler.jsonc forces the Worker to run before static assets and has no pu
   const cfg = JSON.parse(raw.replace(/^\s*\/\/.*$/gm, ''));
   assert.equal(cfg.assets.run_worker_first, true);
   assert.equal(cfg.workers_dev, false);
+});
+
+
+// ---- Cloudflare Access token (the real lock) -------------------------------
+
+function activeRecord(env, email) {
+  env.store.set(`cust:${email}`, JSON.stringify({ status: 'active', eventTimeMs: 1 }));
+}
+
+test('access token: a valid token for an active customer gets the app', async () => {
+  const env = jwtEnv();
+  activeRecord(env, 'cust@example.test');
+  const res = await worker.fetch(jwtReq(mint()), env);
+  assert.equal(res.status, 200);
+  assert.equal(await res.text(), '<app build>');
+});
+
+test('access token: a FORGED plain email header is useless when Access is configured', async () => {
+  const env = jwtEnv();
+  activeRecord(env, 'cust@example.test');
+  const res = await worker.fetch(jwtReq(null, '/', { 'Cf-Access-Authenticated-User-Email': 'cust@example.test' }), env);
+  assert.equal(res.status, 401);
+});
+
+test('access token: the email in the token wins; a forged header beside a valid token changes nothing', async () => {
+  const env = jwtEnv();
+  activeRecord(env, 'real@example.test'); // victim@ has no record
+  const res = await worker.fetch(jwtReq(mint({ email: 'attacker@example.test' }), '/', { 'Cf-Access-Authenticated-User-Email': 'real@example.test' }), env);
+  assert.equal(res.status, 403); // identity is attacker@, who has no record
+});
+
+test('access token: wrong signature (another key, same key id) is refused', async () => {
+  const env = jwtEnv();
+  activeRecord(env, 'cust@example.test');
+  assert.equal((await worker.fetch(jwtReq(mint({ pair: OTHER_KEY })), env)).status, 401);
+});
+
+test('access token: alg "none", HS256 and other algorithms are refused (no algorithm confusion)', async () => {
+  const env = jwtEnv();
+  activeRecord(env, 'cust@example.test');
+  for (const alg of ['none', 'HS256']) assert.equal((await worker.fetch(jwtReq(mint({ alg })), env)).status, 401, alg);
+  // The header names another algorithm but the signature is a genuine RS256 one: refused because the algorithm is pinned.
+  for (const alg of ['RS384', 'ES256', 'PS256']) assert.equal((await worker.fetch(jwtReq(mint({ alg })), env)).status, 401, alg);
+});
+
+test('access token: tampered claims are refused (change the email after signing)', async () => {
+  const env = jwtEnv();
+  activeRecord(env, 'victim@example.test');
+  const [h, , sig] = mint({ email: 'cust@example.test' }).split('.');
+  const forgedPayload = b64u(JSON.stringify({ aud: [APP_AUD], iss: `https://${TEAM}`, exp: Math.floor(Date.now() / 1000) + 3600, email: 'victim@example.test' }));
+  assert.equal((await worker.fetch(jwtReq(`${h}.${forgedPayload}.${sig}`), env)).status, 401);
+});
+
+test('access token: expired, not-yet-valid, wrong issuer, wrong audience, no email are all refused', async () => {
+  const env = jwtEnv();
+  activeRecord(env, 'cust@example.test');
+  const now = Math.floor(Date.now() / 1000);
+  const cases = {
+    'expired': mint({ exp: now - 3600 }),
+    'not yet valid': mint({ nbf: now + 3600 }),
+    'wrong issuer': mint({ iss: 'https://evil.cloudflareaccess.com' }),
+    'wrong audience': mint({ aud: 'aud-someone-else' }),
+    'admin audience on the app': mint({ aud: ADMIN_AUD }),
+    'no email (service token)': mint({ omitEmail: true }),
+  };
+  for (const [name, token] of Object.entries(cases)) assert.equal((await worker.fetch(jwtReq(token), env)).status, 401, name);
+});
+
+test('access token: aud may be a list containing ours; small clock skew is tolerated', async () => {
+  const env = jwtEnv();
+  activeRecord(env, 'cust@example.test');
+  const now = Math.floor(Date.now() / 1000);
+  assert.equal((await worker.fetch(jwtReq(mint({ aud: ['other', APP_AUD] })), env)).status, 200);
+  assert.equal((await worker.fetch(jwtReq(mint({ exp: now - 10 })), env)).status, 200); // inside the 30 s leeway
+  assert.equal((await worker.fetch(jwtReq(mint({ nbf: now + 10 })), env)).status, 200);
+});
+
+test('access token: garbage in the header is a 401, never a crash', async () => {
+  const env = jwtEnv();
+  for (const t of ['x', 'a.b', 'a.b.c', '....', '%%%.%%%.%%%', 'e30.e30.e30', 'x'.repeat(9000), mint().replace(/\./g, '..')]) {
+    assert.equal((await worker.fetch(jwtReq(t), env)).status, 401, t.slice(0, 20));
+  }
+});
+
+test('access token: a token with no record is refused by the entitlement (403), not by the lock', async () => {
+  assert.equal((await worker.fetch(jwtReq(mint({ email: 'newperson@example.test' })), jwtEnv())).status, 403);
+});
+
+test('access token: keys are cached, not fetched on every request', async () => {
+  const env = jwtEnv();
+  activeRecord(env, 'cust@example.test');
+  for (let i = 0; i < 5; i++) await worker.fetch(jwtReq(mint()), env);
+  assert.equal(access.calls, 1);
+});
+
+test('access token: key rotation is picked up, but an unknown key id cannot cause a fetch storm', async () => {
+  const env = jwtEnv();
+  const t0 = Date.now();
+  assert.equal((await verifyAccessJwt(mint({ kid: 'k1' }), env, APP_AUD, t0)).ok, true);
+  assert.equal(access.calls, 1);
+  access.keys = [jwkOf(KEY, 'k1'), jwkOf(OTHER_KEY, 'k2')]; // Cloudflare rotates in a new key
+  const newToken = mint({ kid: 'k2', pair: OTHER_KEY });
+  assert.equal((await verifyAccessJwt(newToken, env, APP_AUD, t0 + 5000)).ok, false, 'too soon to refetch');
+  assert.equal(access.calls, 1);
+  assert.equal((await verifyAccessJwt(newToken, env, APP_AUD, t0 + 60000)).ok, true, 'refetched after the throttle');
+  assert.equal(access.calls, 2);
+  for (let i = 0; i < 5; i++) await verifyAccessJwt(mint({ kid: 'nope' }), env, APP_AUD, t0 + 61000 + i);
+  assert.equal(access.calls, 2, 'repeated bad key ids do not refetch inside the throttle window');
+});
+
+test('access token: Cloudflare keys unreachable on a cold start -> 503, nothing served; stale keys keep working', async () => {
+  const env = jwtEnv();
+  activeRecord(env, 'cust@example.test');
+  access.status = 500;
+  assert.equal((await worker.fetch(jwtReq(mint()), env)).status, 503);
+  access.status = 200;
+  assert.equal((await worker.fetch(jwtReq(mint()), env)).status, 200); // loads fine again
+  access.status = 500; // brief outage after keys are cached and past their TTL
+  const later = Date.now() + 11 * 60 * 1000;
+  assert.equal((await verifyAccessJwt(mint({ now: later }), env, APP_AUD, later)).ok, true);
+});
+
+test('access token: not configured -> everything refused with 503; half-configured -> refused', async () => {
+  const none = jwtEnv();
+  delete none.ACCESS_TEAM_DOMAIN;
+  delete none.ALLOW_UNVERIFIED_ACCESS_HEADER;
+  const res = await worker.fetch(jwtReq(mint(), '/', { 'Cf-Access-Authenticated-User-Email': 'cust@example.test' }), none);
+  assert.equal(res.status, 503);
+  const half = jwtEnv();
+  delete half.ACCESS_APP_AUD;
+  activeRecord(half, 'cust@example.test');
+  assert.equal((await worker.fetch(jwtReq(mint()), half)).status, 503);
+});
+
+test('access token: the test-only header flag is ignored once a team domain is configured', async () => {
+  const env = jwtEnv();
+  env.ALLOW_UNVERIFIED_ACCESS_HEADER = '1';
+  activeRecord(env, 'cust@example.test');
+  const res = await worker.fetch(jwtReq(null, '/', { 'Cf-Access-Authenticated-User-Email': 'cust@example.test' }), env);
+  assert.equal(res.status, 401);
+});
+
+test('access token, admin: needs the ADMIN application audience AND an admin email', async () => {
+  const env = jwtEnv();
+  const payload = { email: 'a@example.test', status: 'active' };
+  const adminToken = mint({ email: ADMIN, aud: ADMIN_AUD });
+  assert.equal((await worker.fetch(jwtAdminReq(adminToken, payload), env)).status, 200);
+  assert.equal(JSON.parse(env.store.get('cust:a@example.test')).status, 'active');
+  // an admin's ordinary app token (wrong audience) cannot be used on admin routes
+  assert.equal((await worker.fetch(jwtAdminReq(mint({ email: ADMIN, aud: APP_AUD }), payload), env)).status, 401);
+  // a customer who somehow holds an admin-audience token is still not on the admin list
+  assert.equal((await worker.fetch(jwtAdminReq(mint({ email: 'rando@example.test', aud: ADMIN_AUD }), payload), env)).status, 403);
+  // no token at all, or only a forged header
+  const forged = new Request('https://gate.example.test/admin/status', { method: 'POST', headers: { 'Cf-Access-Authenticated-User-Email': ADMIN, 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+  assert.equal((await worker.fetch(forged, env)).status, 401);
+  assert.equal((await worker.fetch(jwtAdminReq(adminToken, { email: 'b@example.test', subscriptionId: 'sub_ABC123' }, '/admin/link'), env)).status, 200);
+});
+
+test('access token: webhooks and health need no token (they have their own protection)', async () => {
+  const env = jwtEnv();
+  assert.equal((await worker.fetch(new Request('https://gate.example.test/health'), env)).status, 200);
+  const raw = '{"type":"x"}';
+  assert.equal((await worker.fetch(new Request('https://gate.example.test/webhook/stripe', { method: 'POST', headers: { 'Stripe-Signature': stripeSig(raw) }, body: raw }), env)).status, 200);
+});
+
+test('wrangler.jsonc never ships the test-only switches', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const raw = await readFile(new URL('../wrangler.jsonc', import.meta.url), 'utf8');
+  const cfg = JSON.parse(raw.replace(/^\s*\/\/.*$/gm, ''));
+  assert.equal(cfg.vars.ALLOW_UNVERIFIED_ACCESS_HEADER, undefined);
+  assert.equal(cfg.vars.ACCESS_CERTS_URL, undefined);
+  assert.ok('ACCESS_TEAM_DOMAIN' in cfg.vars && 'ACCESS_APP_AUD' in cfg.vars && 'ACCESS_ADMIN_AUD' in cfg.vars);
 });

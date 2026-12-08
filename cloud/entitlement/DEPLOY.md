@@ -22,8 +22,8 @@ tell me: the fix is to replace Access with an email-code login built into the Wo
 ```
 cd cloud/entitlement
 npm install
-npm test        # expect: 52 pass, 0 fail
-npm run e2e     # expect: ALL PASS (50 checks; takes about a minute)
+npm test        # expect: 70 pass, 0 fail
+npm run e2e     # expect: ALL PASS (60 checks; takes about a minute)
 ```
 STOP if either fails.
 
@@ -61,6 +61,15 @@ anyone could fake that email. So build the lock first. In the Cloudflare dashboa
    | App | `app.yourdomain.com` (everything else) | **Allow**, Include: **Login methods** = One-time PIN |
    The App policy is deliberately broad: anyone who can receive a code is signed in, and the Worker then
    refuses anyone without a paid record. See `PLAN.md` "Access setup".
+4. **Give the Worker the three values it needs to check Access's signed token.** Open each of the Admin and App
+   applications and copy its **Application Audience (AUD) Tag** (the two are different). Your **team domain** is
+   `<your team name>.cloudflareaccess.com` (shown in Zero Trust settings). Put them in `wrangler.jsonc`:
+   ```
+   "ACCESS_TEAM_DOMAIN": "yourteam.cloudflareaccess.com",   // no https://
+   "ACCESS_APP_AUD":     "<AUD tag of the App application>",
+   "ACCESS_ADMIN_AUD":   "<AUD tag of the Admin application>",
+   ```
+   Until all three are set the Worker refuses everything with a 503, which is the safe default.
 
 ## 6. First deploy
 ```
@@ -75,8 +84,14 @@ sent to an Access sign-in page, not shown the app.
 ```
 curl -i -H "Cf-Access-Authenticated-User-Email: you@yourdomain.com" https://app.yourdomain.com/
 ```
-You must get a redirect or a denial from Cloudflare Access. If you see the app or a JSON `access not active`
-reply from the Worker, the Access lock is not in front of the Worker. Delete the route and fix step 5 before going on.
+You must get a redirect to Access sign-in, or a JSON `sign in required` (401). The Worker now verifies Access's
+signed token itself, so a forged header is refused even if the Access lock were missing. If you see the app,
+stop and tell me. If you see `identity unavailable` (503), the three values in step 5.4 are missing or wrong
+(for example the team domain still has `https://`, or an AUD tag was copied from the wrong application).
+
+**STOP check C (the signed token works).** Sign in through the browser and load the app (after the dummy
+customer in step 7). If a signed-in browser gets `sign in required` or `identity unavailable`, the team domain or
+the App AUD tag is wrong. `npx wrangler tail` shows each request while you test.
 
 ## 7. Prove the email login with a dummy customer (no payments yet)
 Sign in at your hostname with a code sent to your admin email. You are refused ("access not active"): correct,
@@ -148,7 +163,5 @@ npx wrangler kv key put "cust:customer@example.com" '{"status":"suspended","even
 `hold: true` stops a later payment event from restoring them. To restore, write the same key with `"status":"active"`.
 
 ## Known gaps to close before many customers
-- **Forgeable header.** The Worker trusts the Access email header. Step 6 checks A and B prove the lock holds, but
-  the stronger fix is for the Worker to verify Access's signed token itself. Recommended before real customers.
 - **Access seat cost** above 50 customers (see the warning at the top).
 - **Real PayPal and Stripe field names** are only tested against fakes. Step 10 settles them.

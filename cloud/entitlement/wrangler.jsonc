@@ -12,6 +12,11 @@
   "assets": { "directory": "./app", "binding": "ASSETS", "run_worker_first": true },
   "vars": {
     "ADMIN_EMAILS": "",
+    // Cloudflare Access (DEPLOY.md step 5). Until these are set the Worker refuses everything (503).
+    // Team domain WITHOUT https://, e.g. "yourteam.cloudflareaccess.com". The AUD tags are on each Access application's page.
+    "ACCESS_TEAM_DOMAIN": "",
+    "ACCESS_APP_AUD": "",
+    "ACCESS_ADMIN_AUD": "",
     // SANDBOX by default. For live use https://api-m.paypal.com (a separate PayPal app, client id and webhook id).
     "PAYPAL_API_BASE": "https://api-m.sandbox.paypal.com",
     "PAYPAL_CLIENT_ID": "",
