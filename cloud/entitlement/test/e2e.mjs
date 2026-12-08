@@ -4,9 +4,12 @@
 // PayPal-shaped server. Run the sandbox checks in PLAN.md for the real thing.
 import http from 'node:http';
 import { spawn } from 'node:child_process';
+import { createHmac } from 'node:crypto';
 
 const GATE = 8799;
 const PP = 8801;
+const ST = 8802;
+const WHSEC = 'whsec_e2e';
 const BASE = `http://127.0.0.1:${GATE}`;
 const ADMIN = 'owner@example.test';
 const email = `e2e-${Date.now()}@example.test`;
@@ -32,11 +35,21 @@ const ppServer = http.createServer((req, res) => {
 });
 await new Promise((r) => ppServer.listen(PP, '127.0.0.1', r));
 
+// ---- fake Stripe ----------------------------------------------------------
+const st = { subscription: null, calls: [] };
+const stServer = http.createServer((req, res) => {
+  st.calls.push({ url: req.url, auth: req.headers.authorization });
+  res.writeHead(st.subscription && req.url.startsWith('/v1/subscriptions/sub_E2E') ? 200 : 404, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify(st.subscription && req.url.startsWith('/v1/subscriptions/sub_E2E') ? st.subscription : {}));
+});
+await new Promise((r) => stServer.listen(ST, '127.0.0.1', r));
+
 // ---- wrangler dev ---------------------------------------------------------
 const wr = spawn('npx', ['wrangler', 'dev', '--port', String(GATE),
   '--var', `PAYPAL_API_BASE:http://127.0.0.1:${PP}`, '--var', 'PAYPAL_CLIENT_ID:cid', '--var', 'PAYPAL_CLIENT_SECRET:csecret',
-  '--var', 'PAYPAL_WEBHOOK_ID:WH-E2E', '--var', `ADMIN_EMAILS:${ADMIN}`], { detached: true, stdio: 'ignore' });
-const stop = () => { try { process.kill(-wr.pid, 'SIGKILL'); } catch { /* already gone */ } ppServer.close(); };
+  '--var', 'PAYPAL_WEBHOOK_ID:WH-E2E', '--var', `ADMIN_EMAILS:${ADMIN}`,
+  '--var', `STRIPE_API_BASE:http://127.0.0.1:${ST}`, '--var', 'STRIPE_API_KEY:rk_e2e', '--var', `STRIPE_WEBHOOK_SECRET:${WHSEC}`], { detached: true, stdio: 'ignore' });
+const stop = () => { try { process.kill(-wr.pid, 'SIGKILL'); } catch { /* already gone */ } ppServer.close(); stServer.close(); };
 process.on('exit', stop);
 let up = false;
 for (let i = 0; i < 60 && !up; i++) {
@@ -125,6 +138,57 @@ check('admin link -> 200', (await admin('/admin/link', { email: other, subscript
 pp.subscription = sub('ACTIVE', 0, 'paypal-name@example.test');
 await hook('BILLING.SUBSCRIPTION.ACTIVATED', { id: SUB });
 check('linked login email gets access', (await gate(other)).status === 200);
+
+// ---- Stripe (card / Google Pay) side by side with PayPal -------------------
+const gp = `gpay-${Date.now()}@example.test`;
+const SSUB = `sub_E2E${Date.now()}`;
+const sSub = (status, extra = {}) => ({ id: SSUB, status, customer: { id: 'cus_e2e', email: gp }, cancel_at_period_end: false, items: { data: [{ current_period_end: Math.floor(Date.now() / 1000) + 20 * 86400 }] }, ...extra });
+const stripeSigned = (raw, t = Math.floor(Date.now() / 1000), secret = WHSEC) => `t=${t},v1=${createHmac('sha256', secret).update(`${t}.${raw}`).digest('hex')}`;
+const stHook = (type, obj, sig) => { const raw = JSON.stringify({ id: 'evt_e2e', type, data: { object: obj } }); return fetch(`${BASE}/webhook/stripe`, { method: 'POST', headers: { 'Stripe-Signature': sig ?? stripeSigned(raw) }, body: raw }); };
+
+check('stripe: no record -> 403', (await gate(gp)).status === 403);
+st.subscription = sSub('active');
+{ const raw = JSON.stringify({ id: 'evt_e2e', type: 'customer.subscription.created', data: { object: { id: SSUB } } });
+  check('stripe: forged signature -> 401', (await fetch(`${BASE}/webhook/stripe`, { method: 'POST', headers: { 'Stripe-Signature': stripeSigned(raw, undefined, 'whsec_wrong') }, body: raw })).status === 401);
+  check('stripe: stale signature -> 401', (await fetch(`${BASE}/webhook/stripe`, { method: 'POST', headers: { 'Stripe-Signature': stripeSigned(raw, Math.floor(Date.now() / 1000) - 3600) }, body: raw })).status === 401); }
+check('stripe: still no access after forged hooks', (await gate(gp)).status === 403);
+check('stripe: created/active -> 200', (await stHook('customer.subscription.created', { id: SSUB })).status === 200);
+check('stripe: Stripe was asked with the restricted key', st.calls.at(-1).auth === 'Bearer rk_e2e' && /expand\[\]=customer/.test(st.calls.at(-1).url));
+check('stripe: active -> app served', (await gate(gp)).status === 200);
+st.subscription = sSub('past_due');
+check('stripe: payment failed (past_due) -> 200', (await stHook('invoice.payment_failed', { subscription: SSUB })).status === 200);
+r = await gate(gp);
+check('stripe: past_due -> served in grace', r.status === 200 && r.headers.get('x-entitlement') === 'grace');
+st.subscription = sSub('active', { cancel_at_period_end: true });
+const sEnd = await (await stHook('customer.subscription.updated', { id: SSUB })).json();
+check('stripe: cancel at period end -> ending', sEnd.status === 'ending' && sEnd.until > Date.now() + 15 * DAY, JSON.stringify(sEnd));
+r = await gate(gp);
+check('stripe: ending -> still served', r.status === 200 && r.headers.get('x-entitlement') === 'ending');
+st.subscription = sSub('canceled');
+await stHook('customer.subscription.deleted', { id: SSUB });
+check('stripe: canceled -> 403', (await gate(gp)).status === 403);
+st.subscription = sSub('unpaid');
+check('stripe: unpaid stays 403', (await stHook('customer.subscription.updated', { id: SSUB })).status === 200 && (await gate(gp)).status === 403);
+
+// Ownership across providers: a PayPal customer's email typed into someone else's Stripe checkout.
+const both = `both-${Date.now()}@example.test`;
+const BSUB = `I-E2EB${Date.now()}`;
+pp.subscription = null;
+{ const real = `I-E2EP${Date.now()}`;
+  const realSub = { status: 'ACTIVE', plan_id: 'P-E2EMONTHLY', subscriber: { email_address: both }, billing_info: { failed_payments_count: 0 } };
+  const oldSub = SUB; // SUB is the fake PayPal id the earlier checks used
+  // point the fake PayPal at a fresh subscription id for this customer
+  const origUrl = ppServer.listeners('request')[0];
+  ppServer.removeAllListeners('request');
+  ppServer.on('request', (req, res) => {
+    if (req.url === `/v1/billing/subscriptions/${real}`) { res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify(realSub)); }
+    return origUrl(req, res);
+  });
+  check('both: PayPal customer activated', (await hook('BILLING.SUBSCRIPTION.ACTIVATED', { id: real })).status === 200 && (await gate(both)).status === 200);
+  st.subscription = { ...sSub('canceled'), customer: { id: 'cus_x', email: both } };
+  const attack = await (await stHook('customer.subscription.deleted', { id: SSUB })).json();
+  check('both: a Stripe cancel naming the PayPal customer\'s email is ignored', attack.why === 'other-subscription', JSON.stringify(attack));
+  check('both: PayPal customer still served', (await gate(both)).status === 200); }
 
 console.log(fails ? `\n${fails} FAILED` : '\nALL PASS');
 stop();

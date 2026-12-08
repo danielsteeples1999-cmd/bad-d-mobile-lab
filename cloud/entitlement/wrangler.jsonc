@@ -13,7 +13,11 @@
     // SANDBOX by default. For live use https://api-m.paypal.com (a separate PayPal app, client id and webhook id).
     "PAYPAL_API_BASE": "https://api-m.sandbox.paypal.com",
     "PAYPAL_CLIENT_ID": "",
-    "PAYPAL_WEBHOOK_ID": ""
+    "PAYPAL_WEBHOOK_ID": "",
     // PAYPAL_CLIENT_SECRET is a secret: `npx wrangler secret put PAYPAL_CLIENT_SECRET`. Never put it here.
+    // Stripe (cards and Google Pay). Test mode and live mode use different keys; the keys decide which is used.
+    "STRIPE_API_BASE": "https://api.stripe.com"
+    // Secrets, never here: `npx wrangler secret put STRIPE_API_KEY` (a RESTRICTED key: read Subscriptions and Customers only)
+    // and `npx wrangler secret put STRIPE_WEBHOOK_SECRET` (the whsec_ value of the webhook endpoint).
   }
 }

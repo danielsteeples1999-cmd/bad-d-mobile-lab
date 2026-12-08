@@ -10,12 +10,12 @@ restore one customer at any time. Monthly version upgrades must not reset anyone
 | File | Purpose |
 |---|---|
 | `src/index.js` | The Worker: gate, PayPal webhook, admin status, admin link |
-| `test/entitlement.test.mjs` | 37 unit tests (KV, assets and PayPal faked) |
-| `test/e2e.mjs` | 33 checks in the REAL local runtime (`wrangler dev`) against a fake PayPal server |
+| `test/entitlement.test.mjs` | 52 unit tests (KV, assets, PayPal and Stripe faked) |
+| `test/e2e.mjs` | 50 checks in the REAL local runtime (`wrangler dev`) against fake PayPal and Stripe servers |
 | `wrangler.jsonc` | KV binding, assets in `app/`, `workers_dev` off, PayPal settings (sandbox by default) |
 | `app/index.html` | Placeholder. Replace with each monthly build |
 
-Run: `npm test` (37/37), `npm run e2e` (33/33), `npm run check` (wrangler 4.162.0 dry-run build).
+Run: `npm test` (52/52), `npm run e2e` (50/50), `npm run check` (wrangler 4.162.0 dry-run build).
 
 The e2e run found a real bug the unit tests missed: Cloudflare serves a file that exists in `app/` BEFORE the
 Worker runs, so `GET /` gave the app to anyone. Fixed with `run_worker_first: true`. Tests were checked to
@@ -65,7 +65,8 @@ expired, and others) and `PAYMENT.SALE.COMPLETED` (renewals). Everything else is
    plus one month. Australian notes and draft terms wording are in `AU_NOTES.md`.
 5. **Customers log in with their PayPal email.** The Worker keys each record to the PayPal payer email, so a
    login with that same email just works with no linking. See "Access setup" below: this needs a deliberate
-   Access policy, because Access only emails a login code to addresses its policy allows.
+   Access policy, because Access only emails a login code to addresses its policy allows. (Stripe customers
+   type their own email at checkout, so it must match the email they will log in with; otherwise link by hand.)
 
 ## Trust model
 - **Identity comes from Cloudflare Access** via `Cf-Access-Authenticated-User-Email`. That header is only
@@ -74,6 +75,46 @@ expired, and others) and `PAYMENT.SALE.COMPLETED` (renewals). Everything else is
 - **Deny by default.** No record, a corrupt record or an unknown status means no access.
 - **Writers are the verified PayPal webhook and the admin routes only.**
 - **Customers' PayPal email must match their login email**, or an admin must link them.
+
+## Two providers side by side (Daniel, 8 Dec: "PayPal and a card, side by side; email login first, card next")
+Both feed the same records, so a customer can be paying through either.
+
+| | PayPal | Stripe (cards, Google Pay) |
+|---|---|---|
+| Webhook route | `/webhook/paypal` | `/webhook/stripe` |
+| How a delivery is verified | PayPal's own verify API (needs the API credentials) | HMAC-SHA256 with the endpoint's signing secret, 5-minute tolerance, any `v1` signature may match (secret rotation), other schemes ignored |
+| Then | read the subscription from PayPal | read the subscription from Stripe (`expand[]=customer`) with a restricted API key |
+| Whose email | PayPal's verified payer email | the email the customer typed at checkout (NOT verified by Stripe) |
+| Grace | `ACTIVE` with failed payments | `past_due` |
+| Suspended | `SUSPENDED`, `EXPIRED`, cancelled after period | `unpaid`, `canceled`, `paused`, `incomplete_expired` |
+| Cancel at period end | cancelled -> works out the end from last payment + plan interval | `cancel_at_period_end` or `cancel_at` -> `ending` until that time (Stripe ends it itself too) |
+
+**Subscription ownership.** A record remembers which subscription set it (`pp:...` or `st:...`). A different
+subscription may *grant* access, but may never *downgrade* a record that currently grants access and that it does
+not own. This closes three holes: a late event from an old cancelled subscription cutting off someone who
+re-subscribed; a stranger typing a victim's email into a Stripe checkout and then cancelling; and a PayPal and a
+Stripe subscription for the same email fighting. It has tests (and a must-fail check).
+
+### Setup order
+1. **Email login first (no payments yet).** Create the Access applications under "Access setup". Test with a
+   dummy record set by hand through `/admin/status`: a person signs in with an emailed code, gets the app when
+   active, and is refused when suspended. Nothing is charged at this stage.
+2. **Card next (Stripe, test mode).** Create the product with one monthly AUD price. Use Stripe Checkout or a
+   Payment Link, and in the dashboard's payment methods turn on cards and Google Pay. Add the webhook endpoint
+   `https://<gate-host>/webhook/stripe` for `customer.subscription.created`, `.updated`, `.deleted`, `invoice.paid`
+   and `invoice.payment_failed`. Save the signing secret and a restricted key (read Subscriptions and Customers).
+   Test with Stripe's test cards, then a real Google Pay card in test mode on a phone or Chrome.
+3. **PayPal alongside (sandbox).** As described in "Deployment" below. Both providers can go live independently.
+4. **Failed payments (Stripe).** In Stripe's billing settings set the retry schedule so the subscription fails after
+   the 3rd failed attempt, and the action when retries run out to "mark as unpaid" (or cancel). Confirm the exact
+   number in test mode: Stripe counts the first attempt, so "3 failed payments" means the original try plus 2 retries.
+5. **Cancelling (Stripe).** Give customers the Stripe customer portal with "cancel at end of billing period" so
+   cancelling keeps access until the paid month ends.
+
+**Google Pay caveat (unconfirmed).** Stripe says Google Pay is compatible with its products including recurring
+payments ([Stripe Google Pay](https://docs.stripe.com/google-pay)), but the support table has a footnote about
+methods not supported in Checkout subscription mode that I could not read. Test Google Pay in a Stripe test-mode
+Checkout subscription before promising it.
 
 ## Access setup (important: two applications)
 Cloudflare Access sends a one-time PIN only to an address that a policy allows
@@ -131,16 +172,8 @@ Replace `app/index.html` (or the assets in `app/`) with the new build and redepl
 nobody's access resets. Keep the previous build in git to roll back.
 
 ## Open questions for Daniel
-1. **Google Pay.** You mentioned Google Pay. Two readings, and I have assumed neither is needed yet:
-   - *Customers paying with Google Pay:* PayPal's Australian subscription pages list PayPal, and cards or bank
-     accounts through the guest flow, but not Google Pay
-     ([PayPal subscriptions](https://www.paypal.com/au/cshelp/article/merchant-subscription-faqs-help289)). Braintree's
-     docs say Google Pay recurring billing depends on how the card is stored
-     ([Braintree Google Pay](https://developer.paypal.com/braintree/articles/guides/payment-methods/google-pay)). I could not
-     confirm Google Pay works for PayPal subscriptions, so confirm with PayPal before promising it. Real Google Pay
-     subscriptions would likely mean a second billing provider, which is a second adapter.
-   - *Logging in with a Google account:* possible in Access, but the Google email must equal the PayPal email.
-   Which did you mean?
+1. **Google Pay at Checkout.** Settled as Stripe, pending the sandbox test in "Setup order" step 2 (Google Pay in a
+   Stripe subscription Checkout). If it is not offered there, we use Stripe's Payment Element, which is a small page change.
 2. **Terms.** Add the draft clauses in `AU_NOTES.md` to your terms of service (a lawyer should check them).
 
 ## Not verified (honest limits)

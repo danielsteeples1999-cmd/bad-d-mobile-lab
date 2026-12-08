@@ -3,6 +3,7 @@
 // Serves the monthly app build only to customers whose record is `active` or `grace`.
 // Records live in KV, keyed by the customer's login email, and are changed by:
 //   - POST /webhook/paypal : PayPal subscription webhooks (verified by PayPal's own API);
+//   - POST /webhook/stripe : Stripe subscription webhooks (HMAC-verified), for Google Pay and card customers;
 //   - POST /admin/status   : manual suspend or restore by an admin (Access-gated), optional hold;
 //   - POST /admin/link     : bind a PayPal subscription id to a login email (when the two differ).
 //
@@ -13,13 +14,16 @@
 //   - No record means DENY. Unknown, malformed or stale data never grants access.
 //   - A webhook is only a TRIGGER. The Worker verifies it with PayPal, then reads the subscription's
 //     current status from PayPal and writes that. Payload fields are never trusted for the decision.
-//   - A record is keyed by the PayPal-verified payer email, or by an admin-made link. A subscription
-//     cannot name its own login email (that would let one customer suspend another).
+//   - A record is keyed by the payer email read from the provider, or by an admin-made link. A subscription
+//     cannot name its own login email, and a record remembers which subscription owns it: another
+//     subscription (an old one, another provider's, or an attacker's) can never downgrade an active
+//     record it does not own. It can only grant access.
 //   - An admin `hold` stops webhooks from changing a record (a hand suspension sticks).
 
 const STATUSES = new Set(['active', 'grace', 'suspended']); // what an admin may set
 const RECORD_STATUSES = new Set([...STATUSES, 'ending']); // `ending` = cancelled but paid through `until`, set only by PayPal events
-const SUB_ID_RE = /^[A-Za-z0-9-]{3,64}$/;
+const SUB_ID_RE = /^[A-Za-z0-9_-]{3,64}$/;
+const enc = new TextEncoder();
 const DEFAULT_PAYPAL_API = 'https://api-m.sandbox.paypal.com'; // sandbox unless PAYPAL_API_BASE says live
 
 export default {
@@ -29,6 +33,7 @@ export default {
 
     if (path === '/health') return json({ ok: true });
     if (path === '/webhook/paypal' && request.method === 'POST') return paypalWebhook(request, env);
+    if (path === '/webhook/stripe' && request.method === 'POST') return stripeWebhook(request, env);
     if (path === '/admin/status' && request.method === 'POST') return adminStatus(request, env);
     if (path === '/admin/link' && request.method === 'POST') return adminLink(request, env);
 
@@ -69,7 +74,7 @@ export function allowsAccess(record, nowMs = Date.now()) {
 
 // Webhook writes (`fromAdmin` false) never change a record that has an admin hold.
 // Writes are also ignored if older than the stored record.
-export async function writeRecord(env, email, status, eventTimeMs, reason, { fromAdmin = false, hold = false, until } = {}) {
+export async function writeRecord(env, email, status, eventTimeMs, reason, { fromAdmin = false, hold = false, until, subId } = {}) {
   const key = recordKey(email);
   const current = await env.ENTITLEMENTS.get(key);
   if (current) {
@@ -77,10 +82,15 @@ export async function writeRecord(env, email, status, eventTimeMs, reason, { fro
       const prev = JSON.parse(current);
       if (!fromAdmin && prev.hold === true) return { applied: false, why: 'held' };
       if (Number.isFinite(prev.eventTimeMs) && eventTimeMs < prev.eventTimeMs) return { applied: false, why: 'stale' };
+      // A subscription that does not own a record that currently grants access may only grant, never downgrade.
+      if (!fromAdmin && subId && prev.subId && prev.subId !== subId && allowsAccess(prev) && status !== 'active') {
+        return { applied: false, why: 'other-subscription' };
+      }
     } catch { /* overwrite corrupt record */ }
   }
   const record = { status, eventTimeMs, reason, hold: fromAdmin ? hold : false, updatedAt: new Date().toISOString() };
   if (status === 'ending') record.until = until;
+  if (!fromAdmin && subId) record.subId = subId;
   await env.ENTITLEMENTS.put(key, JSON.stringify(record));
   return { applied: true, record };
 }
@@ -261,8 +271,119 @@ async function paypalWebhook(request, env) {
   const email = normaliseEmail(linked) || normaliseEmail(sub.subscriber && sub.subscriber.email_address);
   if (!email) return json({ error: 'no customer email on subscription' }, 422);
 
-  const result = await writeRecord(env, email, status, Date.now(), `paypal:${event.event_type}${reasonNote}`, { until });
+  const result = await writeRecord(env, email, status, Date.now(), `paypal:${event.event_type}${reasonNote}`, { until, subId: `pp:${subId}` });
   return json({ applied: result.applied, why: result.why, status: result.applied ? status : undefined, until: result.applied ? until : undefined }, 200);
+}
+
+// ---- Stripe (Google Pay and cards) ---------------------------------------
+
+const STRIPE_SUB_RE = /^sub_[A-Za-z0-9]{3,64}$/;
+const STRIPE_TOLERANCE_S = 300;
+
+async function hmacHex(secret, message) {
+  const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = await crypto.subtle.sign('HMAC', key, enc.encode(message));
+  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function timingSafeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+// Stripe-Signature: t=<unix s>,v1=<hex HMAC-SHA256 of "<t>.<raw body">,v1=<second secret during rotation>,v0=<ignored>
+export async function verifyStripeSignature(header, raw, secret, nowMs = Date.now()) {
+  if (!secret || !header) return false;
+  let t = null;
+  const sigs = [];
+  for (const part of header.split(',')) {
+    const i = part.indexOf('=');
+    if (i < 1) continue;
+    const k = part.slice(0, i).trim();
+    const v = part.slice(i + 1).trim();
+    if (k === 't') t = v;
+    else if (k === 'v1') sigs.push(v); // every other scheme (v0, future) is ignored on purpose
+  }
+  if (!t || !/^\d{1,12}$/.test(t) || sigs.length === 0) return false;
+  if (Math.abs(nowMs / 1000 - Number(t)) > STRIPE_TOLERANCE_S) return false;
+  const expected = await hmacHex(secret, `${t}.${raw}`);
+  return sigs.some((sig) => timingSafeEqual(expected, sig));
+}
+
+// Which subscription does this event concern? Invoice events carry it at `subscription` (older API versions)
+// or `parent.subscription_details.subscription` (newer ones).
+export function stripeSubscriptionIdOf(event) {
+  const o = event && event.data && event.data.object;
+  if (!o || typeof event.type !== 'string') return null;
+  let id = null;
+  if (event.type.startsWith('customer.subscription.')) id = o.id;
+  else if (event.type === 'invoice.paid' || event.type === 'invoice.payment_failed') {
+    id = o.subscription || (o.parent && o.parent.subscription_details && o.parent.subscription_details.subscription);
+  }
+  return typeof id === 'string' && STRIPE_SUB_RE.test(id) ? id : null;
+}
+
+// Map a Stripe subscription (read from Stripe, not from the webhook) to an entitlement.
+// Stripe ends a cancel-at-period-end subscription by itself, but we also check the end time on every request.
+export function stripeEntitlement(sub, nowMs = Date.now()) {
+  switch (sub && sub.status) {
+    case 'active':
+    case 'trialing': {
+      const cancelling = sub.cancel_at_period_end === true || Number.isFinite(sub.cancel_at);
+      if (!cancelling) return { status: 'active' };
+      const ends = ((sub.items && sub.items.data) || []).map((i) => i.current_period_end).filter(Number.isFinite);
+      if (Number.isFinite(sub.current_period_end)) ends.push(sub.current_period_end); // older API versions
+      let endMs = null;
+      if (Number.isFinite(sub.cancel_at)) endMs = sub.cancel_at * 1000;
+      else if (ends.length) endMs = Math.min(...ends) * 1000;
+      if (endMs && endMs > nowMs) return { status: 'ending', until: endMs };
+      return { status: 'suspended', note: endMs ? '' : ' (paid-through date unknown: suspended now, check by hand)' };
+    }
+    case 'past_due':
+      return { status: 'grace' }; // a payment failed and Stripe is retrying
+    case 'unpaid':
+    case 'canceled':
+    case 'incomplete_expired':
+    case 'paused':
+      return { status: 'suspended' };
+    default:
+      return null; // incomplete (first payment not made yet) or unknown: change nothing
+  }
+}
+
+async function stripeWebhook(request, env) {
+  const raw = await request.text();
+  if (raw.length > 262144) return json({ error: 'too large' }, 413);
+  if (!(await verifyStripeSignature(request.headers.get('Stripe-Signature') || '', raw, env.STRIPE_WEBHOOK_SECRET))) {
+    return json({ error: 'not verified' }, 401);
+  }
+  let event;
+  try { event = JSON.parse(raw); } catch { return json({ error: 'bad json' }, 400); }
+
+  const subId = stripeSubscriptionIdOf(event);
+  if (!subId) return json({ ignored: true, type: event.type }, 200);
+  if (!env.STRIPE_API_KEY) return json({ error: 'stripe not configured' }, 503);
+
+  let sub;
+  try {
+    const base = (env.STRIPE_API_BASE || 'https://api.stripe.com').replace(/\/+$/, '');
+    const res = await fetch(`${base}/v1/subscriptions/${subId}?expand[]=customer`, { headers: { Authorization: `Bearer ${env.STRIPE_API_KEY}` } });
+    if (!res.ok) return json({ error: 'subscription lookup failed' }, 502); // Stripe retries the delivery
+    sub = await res.json();
+  } catch { return json({ error: 'subscription lookup failed' }, 502); }
+
+  const ent = stripeEntitlement(sub);
+  if (!ent) return json({ ignored: true, subscriptionStatus: sub.status }, 200);
+
+  const linked = await env.ENTITLEMENTS.get(linkKey(subId));
+  const customer = sub.customer && typeof sub.customer === 'object' ? sub.customer : null;
+  const email = normaliseEmail(linked) || normaliseEmail(customer && customer.email);
+  if (!email) return json({ error: 'no customer email on subscription' }, 422);
+
+  const result = await writeRecord(env, email, ent.status, Date.now(), `stripe:${event.type}${ent.note || ''}`, { until: ent.until, subId: `st:${subId}` });
+  return json({ applied: result.applied, why: result.why, status: result.applied ? ent.status : undefined, until: result.applied ? ent.until : undefined }, 200);
 }
 
 // ---- admin ---------------------------------------------------------------

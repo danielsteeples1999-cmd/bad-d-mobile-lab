@@ -2,7 +2,8 @@
 // Real-runtime behaviour is covered separately by test/e2e.mjs against `wrangler dev`.
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import worker, { normaliseEmail, subscriptionIdOf, statusFromSubscription, addInterval, allowsAccess } from '../src/index.js';
+import { createHmac } from 'node:crypto';
+import worker, { normaliseEmail, subscriptionIdOf, statusFromSubscription, addInterval, allowsAccess, verifyStripeSignature, stripeSubscriptionIdOf, stripeEntitlement } from '../src/index.js';
 
 const ADMIN = 'owner@example.test';
 const realFetch = globalThis.fetch;
@@ -21,15 +22,26 @@ function fakeEnv() {
     PAYPAL_CLIENT_ID: 'cid',
     PAYPAL_CLIENT_SECRET: 'csecret',
     PAYPAL_WEBHOOK_ID: 'WH-123',
+    STRIPE_API_BASE: 'https://stripe.fake',
+    STRIPE_API_KEY: 'rk_test_x',
+    STRIPE_WEBHOOK_SECRET: 'whsec_test',
   };
 }
 
 // A fake PayPal API. `paypal.verdict` and `paypal.subscriptions` are set per test; `paypal.calls` records requests.
 let paypal;
+let stripe;
 beforeEach(() => {
+  stripe = { subscriptions: {}, calls: [], status: 200 };
   paypal = { verdict: 'SUCCESS', subscriptions: {}, plans: {}, calls: [], tokenStatus: 200, subStatus: 200, planStatus: 200 };
   globalThis.fetch = async (url, init = {}) => {
     const u = new URL(url);
+    if (u.host === 'stripe.fake') {
+      stripe.calls.push({ path: u.pathname, search: u.search, auth: init.headers && init.headers.Authorization });
+      const sm = u.pathname.match(/^\/v1\/subscriptions\/([^/]+)$/);
+      if (!sm || stripe.status !== 200 || !stripe.subscriptions[sm[1]]) return new Response('{}', { status: stripe.status === 200 ? 404 : stripe.status });
+      return new Response(JSON.stringify(stripe.subscriptions[sm[1]]), { status: 200 });
+    }
     paypal.calls.push({ path: u.pathname, method: init.method || 'GET', body: init.body, headers: init.headers });
     if (u.pathname === '/v1/oauth2/token') {
       return paypal.tokenStatus === 200
@@ -361,6 +373,209 @@ test('failed payments: 1 and 2 keep access (grace); PayPal suspends the plan at 
   assert.equal(second.headers.get('X-Entitlement'), 'grace');
   await step(sub('SUSPENDED', 'fail@example.test', 3)); // what PayPal does when payment_failure_threshold (3) is reached
   assert.equal((await get()).status, 403);
+});
+
+
+// ---- Stripe (Google Pay and cards) ----------------------------------------
+
+const WHSEC = 'whsec_test';
+const nowS = () => Math.floor(Date.now() / 1000);
+function stripeSig(raw, { t = nowS(), secret = WHSEC, extra = '' } = {}) {
+  return `t=${t},v1=${createHmac('sha256', secret).update(`${t}.${raw}`).digest('hex')}${extra}`;
+}
+function stripeHook(type, object, { sig, raw } = {}) {
+  const body = raw ?? JSON.stringify({ id: 'evt_1', type, data: { object } });
+  return new Request('https://gate.example.test/webhook/stripe', { method: 'POST', headers: { 'Stripe-Signature': sig ?? stripeSig(body) }, body });
+}
+function sSub(status, email, extra = {}) {
+  return { id: 'sub_TEST1', status, customer: { id: 'cus_1', email }, cancel_at_period_end: false, items: { data: [{ current_period_end: nowS() + 20 * 86400 }] }, ...extra };
+}
+
+test('stripe webhook: bad signature, wrong secret, stale timestamp, tampered body, missing header all -> 401, Stripe never called', async () => {
+  const env = fakeEnv();
+  stripe.subscriptions['sub_TEST1'] = sSub('active', 'g@example.test');
+  const obj = { id: 'sub_TEST1' };
+  const raw = JSON.stringify({ id: 'evt_1', type: 'customer.subscription.updated', data: { object: obj } });
+  const cases = {
+    'wrong secret': stripeSig(raw, { secret: 'whsec_other' }),
+    'stale timestamp': stripeSig(raw, { t: nowS() - 3600 }),
+    'future timestamp': stripeSig(raw, { t: nowS() + 3600 }),
+    'tampered body': stripeSig(raw.replace('sub_TEST1', 'sub_TEST2')),
+    'garbage': 'nonsense',
+    'only v0': `t=${nowS()},v0=abc`,
+    'empty': '',
+  };
+  for (const [name, sig] of Object.entries(cases)) {
+    const body = name === 'tampered body' ? raw : raw;
+    const req = new Request('https://gate.example.test/webhook/stripe', { method: 'POST', headers: sig ? { 'Stripe-Signature': sig } : {}, body });
+    assert.equal((await worker.fetch(req, env)).status, 401, name);
+  }
+  assert.equal(stripe.calls.length, 0);
+  assert.equal(env.store.size, 0);
+});
+
+test('stripe webhook: unconfigured secret denies everything', async () => {
+  const env = fakeEnv();
+  env.STRIPE_WEBHOOK_SECRET = '';
+  const raw = '{"type":"x"}';
+  assert.equal((await worker.fetch(stripeHook('x', {}, { raw, sig: stripeSig(raw, { secret: '' }) }), env)).status, 401);
+});
+
+test('stripe signature: rotation (second v1 valid), v0 ignored, and exact format', async () => {
+  const raw = '{"a":1}';
+  const t = nowS();
+  const good = createHmac('sha256', WHSEC).update(`${t}.${raw}`).digest('hex');
+  assert.equal(await verifyStripeSignature(`t=${t},v1=deadbeef,v1=${good}`, raw, WHSEC), true);
+  assert.equal(await verifyStripeSignature(`t=${t},v0=${good}`, raw, WHSEC), false); // v0 is never accepted
+  assert.equal(await verifyStripeSignature(`t=${t},v1=${good.slice(0, -1)}0`, raw, WHSEC), false);
+  assert.equal(await verifyStripeSignature(`t=${t},v1=${good}`, raw + ' ', WHSEC), false); // one byte off
+  assert.equal(await verifyStripeSignature(`t=abc,v1=${good}`, raw, WHSEC), false);
+});
+
+test('stripe: Google Pay customer lifecycle active -> past_due (grace) -> active -> cancel at period end (ending) -> canceled', async () => {
+  const env = fakeEnv();
+  const send = async (type, sub) => { stripe.subscriptions['sub_TEST1'] = sub; return worker.fetch(stripeHook(type, type.startsWith('invoice.') ? { subscription: 'sub_TEST1' } : { id: 'sub_TEST1' }), env); };
+  const rec = () => JSON.parse(env.store.get('cust:gpay@example.test'));
+  assert.equal((await send('customer.subscription.created', sSub('active', 'GPay@Example.test'))).status, 200);
+  assert.equal(rec().status, 'active');
+  assert.equal(stripe.calls.at(-1).auth, 'Bearer rk_test_x');
+  assert.match(stripe.calls.at(-1).search, /expand\[\]=customer/);
+  await send('invoice.payment_failed', sSub('past_due', 'gpay@example.test'));
+  assert.equal(rec().status, 'grace');
+  assert.equal((await worker.fetch(appReq('gpay@example.test'), env)).headers.get('X-Entitlement'), 'grace');
+  await send('invoice.paid', sSub('active', 'gpay@example.test'));
+  assert.equal(rec().status, 'active');
+  const end = nowS() + 12 * 86400;
+  const r = await send('customer.subscription.updated', sSub('active', 'gpay@example.test', { cancel_at_period_end: true, items: { data: [{ current_period_end: end }] } }));
+  assert.equal((await r.json()).status, 'ending');
+  assert.equal(rec().until, end * 1000);
+  const served = await worker.fetch(appReq('gpay@example.test'), env);
+  assert.equal(served.status, 200);
+  assert.equal(served.headers.get('X-Entitlement'), 'ending');
+  await send('customer.subscription.deleted', sSub('canceled', 'gpay@example.test'));
+  assert.equal(rec().status, 'suspended');
+  assert.equal((await worker.fetch(appReq('gpay@example.test'), env)).status, 403);
+});
+
+test('stripe: unpaid (retries exhausted), paused and incomplete_expired suspend; incomplete changes nothing', async () => {
+  const env = fakeEnv();
+  for (const [i, st] of ['unpaid', 'paused', 'incomplete_expired'].entries()) {
+    stripe.subscriptions['sub_TEST1'] = sSub(st, `s${i}@example.test`);
+    await worker.fetch(stripeHook('customer.subscription.updated', { id: 'sub_TEST1' }), env);
+    assert.equal(JSON.parse(env.store.get(`cust:s${i}@example.test`)).status, 'suspended', st);
+  }
+  stripe.subscriptions['sub_TEST1'] = sSub('incomplete', 'inc@example.test');
+  const res = await worker.fetch(stripeHook('customer.subscription.created', { id: 'sub_TEST1' }), env);
+  assert.equal((await res.json()).ignored, true);
+  assert.equal(env.store.has('cust:inc@example.test'), false);
+});
+
+test('stripe: the decision comes from Stripe, not the webhook payload', async () => {
+  const env = fakeEnv();
+  stripe.subscriptions['sub_TEST1'] = sSub('active', 'truth@example.test');
+  // payload claims canceled and a different email
+  await worker.fetch(stripeHook('customer.subscription.deleted', { id: 'sub_TEST1', status: 'canceled', customer: { email: 'liar@example.test' } }), env);
+  assert.equal(JSON.parse(env.store.get('cust:truth@example.test')).status, 'active');
+  assert.equal(env.store.has('cust:liar@example.test'), false);
+});
+
+test('stripe: cancel with no usable period end fails closed; cancel_at and older top-level period are understood', () => {
+  const now = Math.floor(Date.now() / 1000) * 1000; // whole seconds, as Stripe sends
+  assert.deepEqual(stripeEntitlement({ status: 'active', cancel_at_period_end: true, items: { data: [] } }, now).status, 'suspended');
+  assert.match(stripeEntitlement({ status: 'active', cancel_at_period_end: true }, now).note, /unknown/);
+  const old = stripeEntitlement({ status: 'active', cancel_at_period_end: true, current_period_end: now / 1000 + 100 }, now); // older API shape
+  assert.equal(old.status, 'ending');
+  const scheduled = stripeEntitlement({ status: 'active', cancel_at: now / 1000 + 500 }, now);
+  assert.equal(scheduled.status, 'ending');
+  assert.equal(scheduled.until, (now / 1000 + 500) * 1000);
+  assert.equal(stripeEntitlement({ status: 'active', cancel_at: now / 1000 - 5 }, now).status, 'suspended'); // already passed
+  assert.equal(stripeEntitlement({ status: 'trialing' }, now).status, 'active');
+  assert.equal(stripeEntitlement({ status: 'past_due' }, now).status, 'grace');
+  assert.equal(stripeEntitlement(null, now), null);
+});
+
+test('stripe: invoice events carry the subscription id in either API shape; junk ids are ignored', () => {
+  assert.equal(stripeSubscriptionIdOf({ type: 'invoice.paid', data: { object: { subscription: 'sub_ABC123' } } }), 'sub_ABC123');
+  assert.equal(stripeSubscriptionIdOf({ type: 'invoice.payment_failed', data: { object: { parent: { subscription_details: { subscription: 'sub_ABC123' } } } } }), 'sub_ABC123');
+  assert.equal(stripeSubscriptionIdOf({ type: 'customer.subscription.updated', data: { object: { id: 'sub_ABC123' } } }), 'sub_ABC123');
+  assert.equal(stripeSubscriptionIdOf({ type: 'customer.subscription.updated', data: { object: { id: 'sub_../x' } } }), null);
+  assert.equal(stripeSubscriptionIdOf({ type: 'invoice.paid', data: { object: { subscription: null } } }), null);
+  assert.equal(stripeSubscriptionIdOf({ type: 'charge.succeeded', data: { object: { id: 'ch_1' } } }), null);
+  assert.equal(stripeSubscriptionIdOf(null), null);
+});
+
+test('stripe: Stripe lookup fails -> 502 (Stripe retries), customer not expanded -> 422, nothing written', async () => {
+  const env = fakeEnv();
+  stripe.subscriptions['sub_TEST1'] = sSub('active', 'x@example.test');
+  stripe.status = 500;
+  assert.equal((await worker.fetch(stripeHook('customer.subscription.updated', { id: 'sub_TEST1' }), env)).status, 502);
+  stripe.status = 200;
+  stripe.subscriptions['sub_TEST1'] = { ...sSub('active', 'x@example.test'), customer: 'cus_1' }; // string, not expanded
+  assert.equal((await worker.fetch(stripeHook('customer.subscription.updated', { id: 'sub_TEST1' }), env)).status, 422);
+  assert.equal(env.store.size, 0);
+});
+
+test('stripe: admin link maps a subscription to a different login email', async () => {
+  const env = fakeEnv();
+  await worker.fetch(adminReq('/admin/link', ADMIN, { email: 'login@example.test', subscriptionId: 'sub_TEST1' }), env);
+  stripe.subscriptions['sub_TEST1'] = sSub('active', 'card.holder@example.test');
+  await worker.fetch(stripeHook('customer.subscription.created', { id: 'sub_TEST1' }), env);
+  assert.equal((await worker.fetch(appReq('login@example.test'), env)).status, 200);
+  assert.equal(env.store.has('cust:card.holder@example.test'), false);
+});
+
+// ---- ownership: one subscription cannot downgrade a record it does not own -----
+
+test('ownership: a late event from an OLD cancelled subscription does not cut off a customer who re-subscribed', async () => {
+  const env = fakeEnv();
+  paypal.plans['P-MONTHLY1'] = MONTHLY;
+  paypal.subscriptions['I-OLD2'] = cancelled('twice@example.test', 60); // old, long over
+  paypal.subscriptions['I-NEW2'] = sub('ACTIVE', 'twice@example.test');
+  await worker.fetch(hook('BILLING.SUBSCRIPTION.ACTIVATED', { id: 'I-NEW2' }).req, env); // re-subscribed
+  const late = await worker.fetch(hook('BILLING.SUBSCRIPTION.CANCELLED', { id: 'I-OLD2' }).req, env); // late delivery for the old one
+  assert.equal((await late.json()).why, 'other-subscription');
+  assert.equal((await worker.fetch(appReq('twice@example.test'), env)).status, 200);
+});
+
+test('ownership: a stranger\'s Stripe subscription naming a PayPal customer\'s email cannot suspend them', async () => {
+  const env = fakeEnv();
+  paypal.subscriptions['I-REAL1'] = sub('ACTIVE', 'victim@example.test');
+  await worker.fetch(hook('BILLING.SUBSCRIPTION.ACTIVATED', { id: 'I-REAL1' }).req, env);
+  for (const st of ['canceled', 'unpaid', 'past_due']) {
+    stripe.subscriptions['sub_TEST1'] = sSub(st, 'victim@example.test'); // attacker typed the victim's email at checkout
+    const res = await (await worker.fetch(stripeHook('customer.subscription.deleted', { id: 'sub_TEST1' }), env)).json();
+    assert.equal(res.why, 'other-subscription', st);
+  }
+  assert.equal((await worker.fetch(appReq('victim@example.test'), env)).status, 200);
+});
+
+test('ownership: a different subscription can still GRANT access, and takes over', async () => {
+  const env = fakeEnv();
+  env.store.set('cust:grant@example.test', JSON.stringify({ status: 'suspended', eventTimeMs: 1, subId: 'pp:I-GONE1' }));
+  stripe.subscriptions['sub_TEST1'] = sSub('active', 'grant@example.test');
+  await worker.fetch(stripeHook('customer.subscription.created', { id: 'sub_TEST1' }), env);
+  const rec = JSON.parse(env.store.get('cust:grant@example.test'));
+  assert.equal(rec.status, 'active');
+  assert.equal(rec.subId, 'st:sub_TEST1');
+});
+
+test('ownership: a non-owner may change a record that is NOT granting access (e.g. already suspended)', async () => {
+  const env = fakeEnv();
+  env.store.set('cust:idle@example.test', JSON.stringify({ status: 'suspended', eventTimeMs: 1, subId: 'pp:I-GONE2' }));
+  stripe.subscriptions['sub_TEST1'] = sSub('past_due', 'idle@example.test');
+  const res = await (await worker.fetch(stripeHook('invoice.payment_failed', { subscription: 'sub_TEST1' }), env)).json();
+  assert.equal(res.applied, true); // nothing to protect: it moves suspended -> grace under the new owner
+});
+
+test('ownership: the owner can downgrade its own record, and an admin can override anyone', async () => {
+  const env = fakeEnv();
+  stripe.subscriptions['sub_TEST1'] = sSub('active', 'own@example.test');
+  await worker.fetch(stripeHook('customer.subscription.created', { id: 'sub_TEST1' }), env);
+  stripe.subscriptions['sub_TEST1'] = sSub('canceled', 'own@example.test');
+  await worker.fetch(stripeHook('customer.subscription.deleted', { id: 'sub_TEST1' }), env);
+  assert.equal(JSON.parse(env.store.get('cust:own@example.test')).status, 'suspended');
+  await worker.fetch(adminReq('/admin/status', ADMIN, { email: 'own@example.test', status: 'active', reason: 'comp' }), env);
+  assert.equal((await worker.fetch(appReq('own@example.test'), env)).status, 200);
 });
 
 // ---- admin ---------------------------------------------------------------
