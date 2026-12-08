@@ -1,0 +1,14 @@
+{
+  "name": "bad-d-entitlement",
+  "private": true,
+  "type": "module",
+  "description": "BAD-D entitlement gate: serves the app only to customers whose KV record is active or in grace. Billing webhook and admin switch update the record.",
+  "scripts": {
+    "test": "node --test test/entitlement.test.mjs",
+    "check": "wrangler deploy --dry-run --outdir .dist",
+    "dev": "wrangler dev"
+  },
+  "devDependencies": {
+    "wrangler": "4.162.0"
+  }
+}
