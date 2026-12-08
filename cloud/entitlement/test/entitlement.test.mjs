@@ -3,9 +3,26 @@
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac, generateKeyPairSync, sign as nodeSign } from 'node:crypto';
-import worker, { normaliseEmail, subscriptionIdOf, statusFromSubscription, addInterval, allowsAccess, verifyStripeSignature, stripeSubscriptionIdOf, stripeEntitlement, verifyAccessJwt, resetAccessKeyCache } from '../src/index.js';
+import worker, { normaliseEmail, subscriptionIdOf, statusFromSubscription, addInterval, allowsAccess, verifyStripeSignature, stripeSubscriptionIdOf, stripeEntitlement, verifyAccessJwt, resetAccessKeyCache, LoginBox, authMode, createSessionToken, verifySessionToken } from '../src/index.js';
 
 const ADMIN = 'owner@example.test';
+
+// Reads wrangler.jsonc (JSON with comments). Strips // comments that are outside of strings, including ones after a value.
+async function readConfig() {
+  const { readFile } = await import('node:fs/promises');
+  const raw = await readFile(new URL('../wrangler.jsonc', import.meta.url), 'utf8');
+  let out = '';
+  let inStr = false;
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i];
+    if (inStr) { out += c; if (c === '\\') { out += raw[++i]; } else if (c === '"') inStr = false; continue; }
+    if (c === '"') { inStr = true; out += c; continue; }
+    if (c === '/' && raw[i + 1] === '/') { while (i < raw.length && raw[i] !== '\n') i++; out += '\n'; continue; }
+    out += c;
+  }
+  return JSON.parse(out);
+}
+
 
 // ---- Cloudflare Access token fixtures: a real RSA key, a JWKS the fake Cloudflare serves, and a token minter ----
 const TEAM = 'team.cloudflareaccess.com';
@@ -38,6 +55,7 @@ const jwtAdminReq = (token, payload, path = '/admin/status') => new Request(`htt
   method: 'POST', headers: { 'Cf-Access-Jwt-Assertion': token, 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
 });
 let access;
+let email;
 const realFetch = globalThis.fetch;
 
 function fakeEnv() {
@@ -65,12 +83,18 @@ function fakeEnv() {
 let paypal;
 let stripe;
 beforeEach(() => {
+  email = { sent: [], status: 200 };
   resetAccessKeyCache();
   access = { keys: [jwkOf(KEY, 'k1')], status: 200, calls: 0 };
   stripe = { subscriptions: {}, calls: [], status: 200 };
   paypal = { verdict: 'SUCCESS', subscriptions: {}, plans: {}, calls: [], tokenStatus: 200, subStatus: 200, planStatus: 200 };
   globalThis.fetch = async (url, init = {}) => {
     const u = new URL(url);
+    if (u.host === 'email.fake') {
+      if (email.status !== 200) return new Response('{}', { status: email.status });
+      email.sent.push({ auth: init.headers.Authorization, ...JSON.parse(init.body) });
+      return new Response('{"id":"e1"}', { status: 200 });
+    }
     if (u.host === TEAM) {
       access.calls++;
       return access.status === 200 && u.pathname === '/cdn-cgi/access/certs'
@@ -708,9 +732,7 @@ test('normaliseEmail rejects junk', () => {
 // Regression guard. In the real runtime, Cloudflare serves a matching static asset BEFORE the Worker runs unless
 // run_worker_first is true, which would hand the app to anyone with no login or payment (found in the e2e run, 8 Dec).
 test('wrangler.jsonc forces the Worker to run before static assets and has no public workers.dev route', async () => {
-  const { readFile } = await import('node:fs/promises');
-  const raw = await readFile(new URL('../wrangler.jsonc', import.meta.url), 'utf8');
-  const cfg = JSON.parse(raw.replace(/^\s*\/\/.*$/gm, ''));
+  const cfg = await readConfig();
   assert.equal(cfg.assets.run_worker_first, true);
   assert.equal(cfg.workers_dev, false);
 });
@@ -879,10 +901,376 @@ test('access token: webhooks and health need no token (they have their own prote
 });
 
 test('wrangler.jsonc never ships the test-only switches', async () => {
-  const { readFile } = await import('node:fs/promises');
-  const raw = await readFile(new URL('../wrangler.jsonc', import.meta.url), 'utf8');
-  const cfg = JSON.parse(raw.replace(/^\s*\/\/.*$/gm, ''));
+  const cfg = await readConfig();
   assert.equal(cfg.vars.ALLOW_UNVERIFIED_ACCESS_HEADER, undefined);
   assert.equal(cfg.vars.ACCESS_CERTS_URL, undefined);
   assert.ok('ACCESS_TEAM_DOMAIN' in cfg.vars && 'ACCESS_APP_AUD' in cfg.vars && 'ACCESS_ADMIN_AUD' in cfg.vars);
+});
+
+
+// ---- Built-in email login (AUTH_MODE=email) ---------------------------------
+
+const AUTH_SECRET = 'a'.repeat(40);
+function fakeBoxNamespace(env) {
+  const boxes = new Map();
+  return {
+    boxes,
+    idFromName: (n) => n,
+    get(id) {
+      if (!boxes.has(id)) {
+        const map = new Map();
+        const state = { storage: {
+          async get(k) { await Promise.resolve(); return map.has(k) ? structuredClone(map.get(k)) : undefined; },
+          async put(k, v) { await Promise.resolve(); map.set(k, structuredClone(v)); },
+          async delete(k) { await Promise.resolve(); map.delete(k); },
+        } };
+        boxes.set(id, new LoginBox(state, env));
+      }
+      return { fetch: (req) => boxes.get(id).fetch(req) };
+    },
+  };
+}
+function loginEnv() {
+  const env = fakeEnv();
+  delete env.ALLOW_UNVERIFIED_ACCESS_HEADER;
+  env.AUTH_MODE = 'email';
+  env.AUTH_SECRET = AUTH_SECRET;
+  env.EMAIL_FROM = 'BAD-D <login@example.test>';
+  env.EMAIL_API_KEY = 're_test_key';
+  env.EMAIL_API_URL = 'https://email.fake/send';
+  env.LOGIN = fakeBoxNamespace(env);
+  return env;
+}
+function mkCtx() {
+  const pending = [];
+  return { waitUntil: (p) => pending.push(p), flush: () => Promise.all(pending.splice(0)) };
+}
+const post = (path, body, headers = {}) => new Request(`https://gate.example.test${path}`, {
+  method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body),
+});
+async function requestCode(env, who, ctx = mkCtx()) {
+  const res = await worker.fetch(post('/auth/request', { email: who }), env, ctx);
+  await ctx.flush();
+  return res;
+}
+const lastCode = () => email.sent.at(-1).text.match(/\b(\d{6})\b/)[1];
+const cookieOf = (res) => (res.headers.get('set-cookie') || '').split(';')[0];
+const withCookie = (cookie, path = '/', headers = {}) => new Request(`https://gate.example.test${path}`, { headers: { Cookie: cookie, ...headers } });
+async function signIn(env, who) {
+  await requestCode(env, who);
+  const res = await worker.fetch(post('/auth/verify', { email: who, code: lastCode() }), env);
+  assert.equal(res.status, 200);
+  return cookieOf(res);
+}
+
+test('email login: the whole flow (code emailed, verified, session cookie, app served)', async () => {
+  const env = loginEnv();
+  activeRecord(env, 'cust@example.test');
+  const res = await requestCode(env, 'Cust@Example.test');
+  assert.equal(res.status, 200);
+  assert.equal(email.sent.length, 1);
+  const mail = email.sent[0];
+  assert.deepEqual(mail.to, ['cust@example.test']);
+  assert.equal(mail.from, 'BAD-D <login@example.test>');
+  assert.equal(mail.auth, 'Bearer re_test_key');
+  assert.match(mail.text, /\b\d{6}\b/);
+
+  const ok = await worker.fetch(post('/auth/verify', { email: 'cust@example.test', code: lastCode() }), env);
+  assert.equal(ok.status, 200);
+  const raw = ok.headers.get('set-cookie');
+  assert.match(raw, /^__Host-bd_session=/);
+  for (const flag of ['Path=/', 'HttpOnly', 'Secure', 'SameSite=Lax', 'Max-Age=1209600']) assert.ok(raw.includes(flag), flag);
+
+  const app = await worker.fetch(withCookie(cookieOf(ok)), env);
+  assert.equal(app.status, 200);
+  assert.equal(await app.text(), '<app build>');
+});
+
+test('email login: no session is a 401 for scripts and a redirect to /login for browsers', async () => {
+  const env = loginEnv();
+  assert.equal((await worker.fetch(new Request('https://gate.example.test/'), env)).status, 401);
+  const nav = await worker.fetch(new Request('https://gate.example.test/', { headers: { Accept: 'text/html,application/xhtml+xml' } }), env);
+  assert.equal(nav.status, 302);
+  assert.equal(nav.headers.get('location'), '/login');
+});
+
+test('email login: an address with NO access gets the same answer and NO email (no spam relay, no account probing)', async () => {
+  const env = loginEnv();
+  env.store.set('cust:gone@example.test', JSON.stringify({ status: 'suspended', eventTimeMs: 1 }));
+  const known = (activeRecord(env, 'real@example.test'), await requestCode(env, 'real@example.test'));
+  const knownBody = await known.text();
+  email.sent.length = 0;
+  for (const who of ['stranger@example.test', 'gone@example.test']) {
+    const r = await requestCode(env, who);
+    assert.equal(r.status, known.status);
+    assert.equal(await r.text(), knownBody, 'identical body');
+  }
+  assert.equal(email.sent.length, 0);
+});
+
+test('email login: an admin address with no customer record can still get a code', async () => {
+  const env = loginEnv();
+  await requestCode(env, ADMIN);
+  assert.equal(email.sent.length, 1);
+});
+
+test('email login: bad email format is a 400; the answer to a good one does not wait for the email to send', async () => {
+  const env = loginEnv();
+  assert.equal((await requestCode(env, 'nope')).status, 400);
+  activeRecord(env, 'slow@example.test');
+  const ctx = mkCtx();
+  const res = await worker.fetch(post('/auth/request', { email: 'slow@example.test' }), env, ctx);
+  assert.equal(res.status, 200);
+  assert.equal(email.sent.length, 0, 'sending happens after the answer, via waitUntil');
+  await ctx.flush();
+  assert.equal(email.sent.length, 1);
+});
+
+test('email login: the email provider failing does not leak or crash', async () => {
+  const env = loginEnv();
+  activeRecord(env, 'cust@example.test');
+  email.status = 500;
+  const res = await requestCode(env, 'cust@example.test');
+  assert.equal(res.status, 200);
+});
+
+test('email login: wrong codes fail; the 5th wrong guess kills the code, even for the right code afterwards', async () => {
+  const env = loginEnv();
+  activeRecord(env, 'cust@example.test');
+  await requestCode(env, 'cust@example.test');
+  const good = lastCode();
+  const wrong = good === '000000' ? '111111' : '000000';
+  for (let i = 0; i < 5; i++) assert.equal((await worker.fetch(post('/auth/verify', { email: 'cust@example.test', code: wrong }), env)).status, 401);
+  assert.equal((await worker.fetch(post('/auth/verify', { email: 'cust@example.test', code: good }), env)).status, 401);
+});
+
+test('email login: 100 PARALLEL guesses cannot beat the attempt limit', async () => {
+  const env = loginEnv();
+  activeRecord(env, 'cust@example.test');
+  await requestCode(env, 'cust@example.test');
+  const good = lastCode();
+  const tries = [];
+  for (let n = 0; n < 100; n++) { const g = String(n).padStart(6, '0'); if (g !== good) tries.push(worker.fetch(post('/auth/verify', { email: 'cust@example.test', code: g }), env)); }
+  const results = await Promise.all(tries);
+  assert.ok(results.every((r) => r.status === 401));
+  assert.equal((await worker.fetch(post('/auth/verify', { email: 'cust@example.test', code: good }), env)).status, 401, 'the code is dead after 5 guesses');
+});
+
+test('login box: parallel guesses inside the box are serialised (storage that really yields between operations)', async () => {
+  const env = loginEnv();
+  const map = new Map();
+  const tick = () => new Promise((r) => setTimeout(r, 1)); // a real pause, so un-serialised calls would interleave
+  const state = { storage: {
+    async get(k) { await tick(); return map.has(k) ? structuredClone(map.get(k)) : undefined; },
+    async put(k, v) { await tick(); map.set(k, structuredClone(v)); },
+    async delete(k) { await tick(); map.delete(k); },
+  } };
+  const box = new LoginBox(state, env);
+  const call = (path, body) => box.fetch(new Request(`https://login-box${path}`, { method: 'POST', body: JSON.stringify({ email: 'cust@example.test', ...body }) })).then((r) => r.json());
+  const { code } = await call('/request', { now: Date.now() });
+  const wrong = code === '000000' ? '111111' : '000000';
+  const results = await Promise.all(Array.from({ length: 50 }, () => call('/verify', { code: wrong, now: Date.now() })));
+  assert.ok(results.every((r) => r.ok === false));
+  assert.deepEqual(await call('/verify', { code, now: Date.now() }), { ok: false }, 'the code must be dead after 5 guesses, however they arrive');
+});
+
+test('email login: a code works once, and a newer code replaces the older one', async () => {
+  const env = loginEnv();
+  activeRecord(env, 'cust@example.test');
+  await requestCode(env, 'cust@example.test');
+  const first = lastCode();
+  await requestCode(env, 'cust@example.test');
+  const second = lastCode();
+  if (first !== second) assert.equal((await worker.fetch(post('/auth/verify', { email: 'cust@example.test', code: first }), env)).status, 401);
+  assert.equal((await worker.fetch(post('/auth/verify', { email: 'cust@example.test', code: second }), env)).status, 200);
+  assert.equal((await worker.fetch(post('/auth/verify', { email: 'cust@example.test', code: second }), env)).status, 401, 'single use');
+});
+
+test('email login: a code is useless for a different email, and malformed codes are refused', async () => {
+  const env = loginEnv();
+  activeRecord(env, 'cust@example.test');
+  activeRecord(env, 'other@example.test');
+  await requestCode(env, 'cust@example.test');
+  const code = lastCode();
+  assert.equal((await worker.fetch(post('/auth/verify', { email: 'other@example.test', code }), env)).status, 401);
+  for (const bad of ['', '12345', '1234567', 'abcdef', '12 345', null, 123456]) {
+    assert.equal((await worker.fetch(post('/auth/verify', { email: 'cust@example.test', code: bad }), env)).status, 401, String(bad));
+  }
+});
+
+test('email login: codes expire after 10 minutes (checked in the box with its own clock)', async () => {
+  const env = loginEnv();
+  const box = env.LOGIN.get(env.LOGIN.idFromName('x'));
+  const call = (path, body) => box.fetch(new Request(`https://login-box${path}`, { method: 'POST', body: JSON.stringify({ email: 'cust@example.test', ...body }) })).then((r) => r.json());
+  const t0 = 1_000_000;
+  const { code } = await call('/request', { now: t0 });
+  assert.deepEqual(await call('/verify', { code, now: t0 + 10 * 60 * 1000 + 1 }), { ok: false });
+  const again = await call('/request', { now: t0 + 11 * 60 * 1000 });
+  assert.deepEqual(await call('/verify', { code: again.code, now: t0 + 11 * 60 * 1000 + 5000 }), { ok: true });
+});
+
+test('email login: 5 codes per hour per email, then none until the hour is up', async () => {
+  const env = loginEnv();
+  const box = env.LOGIN.get(env.LOGIN.idFromName('y'));
+  const call = (now) => box.fetch(new Request('https://login-box/request', { method: 'POST', body: JSON.stringify({ email: 'cust@example.test', now }) })).then((r) => r.json());
+  const t0 = 5_000_000;
+  for (let i = 0; i < 5; i++) assert.ok((await call(t0 + i * 1000)).code);
+  assert.deepEqual(await call(t0 + 6000), { limited: true });
+  assert.ok((await call(t0 + 60 * 60 * 1000 + 1)).code, 'a new hour');
+});
+
+test('email login: through the Worker, the 6th request in an hour sends no email', async () => {
+  const env = loginEnv();
+  activeRecord(env, 'cust@example.test');
+  for (let i = 0; i < 7; i++) await requestCode(env, 'cust@example.test');
+  assert.equal(email.sent.length, 5);
+});
+
+test('email login: codes are stored only as an HMAC, never in plain text', async () => {
+  const env = loginEnv();
+  activeRecord(env, 'cust@example.test');
+  await requestCode(env, 'cust@example.test');
+  const code = lastCode();
+  const dump = JSON.stringify([...env.LOGIN.boxes.entries()].map(([k, b]) => [k, b.state.storage]));
+  assert.ok(!dump.includes(code));
+});
+
+test('email login: tampered, forged, expired and rotated sessions are all refused', async () => {
+  const env = loginEnv();
+  activeRecord(env, 'victim@example.test');
+  activeRecord(env, 'cust@example.test');
+  const cookie = await signIn(env, 'cust@example.test');
+  const token = cookie.split('=').slice(1).join('=');
+  const [payload, sig] = token.split('.');
+  // change the email inside the payload, keep the signature
+  const forged = Buffer.from(JSON.stringify({ e: 'victim@example.test', i: 1, x: 99999999999, v: '1' })).toString('base64url');
+  assert.equal((await worker.fetch(withCookie(`__Host-bd_session=${forged}.${sig}`), env)).status, 401);
+  // signature flipped
+  const flippedSig = sig.slice(0, -1) + (sig.endsWith('0') ? '1' : '0');
+  assert.equal((await worker.fetch(withCookie(`__Host-bd_session=${payload}.${flippedSig}`), env)).status, 401);
+  // a token signed with another secret
+  const otherSecret = await createSessionToken({ ...env, AUTH_SECRET: 'b'.repeat(40) }, 'victim@example.test');
+  assert.equal((await worker.fetch(withCookie(`__Host-bd_session=${otherSecret}`), env)).status, 401);
+  // expired (signed with the right secret, 15 days ago)
+  const old = await createSessionToken(env, 'cust@example.test', Math.floor(Date.now() / 1000) - 15 * 86400);
+  assert.equal((await worker.fetch(withCookie(`__Host-bd_session=${old}`), env)).status, 401);
+  // garbage
+  for (const g of ['x', 'a.b', '..', '.'.repeat(5), 'a'.repeat(2000)]) assert.equal((await worker.fetch(withCookie(`__Host-bd_session=${g}`), env)).status, 401, g.slice(0, 10));
+  // the real one still works, and rotating SESSION_EPOCH signs everyone out
+  assert.equal((await worker.fetch(withCookie(cookie), env)).status, 200);
+  env.SESSION_EPOCH = '2';
+  assert.equal((await worker.fetch(withCookie(cookie), env)).status, 401);
+});
+
+test('email login: a plain cookie without the __Host- name, or a forged email header, grants nothing', async () => {
+  const env = loginEnv();
+  activeRecord(env, 'cust@example.test');
+  const cookie = await signIn(env, 'cust@example.test');
+  const value = cookie.split('=').slice(1).join('=');
+  assert.equal((await worker.fetch(withCookie(`bd_session=${value}`), env)).status, 401);
+  assert.equal((await worker.fetch(new Request('https://gate.example.test/', { headers: { 'Cf-Access-Authenticated-User-Email': 'cust@example.test' } }), env)).status, 401);
+});
+
+test('email login: a signed-in customer is cut off the moment their record is suspended (no waiting for the cookie to expire)', async () => {
+  const env = loginEnv();
+  activeRecord(env, 'cust@example.test');
+  const cookie = await signIn(env, 'cust@example.test');
+  assert.equal((await worker.fetch(withCookie(cookie), env)).status, 200);
+  env.store.set('cust:cust@example.test', JSON.stringify({ status: 'suspended', eventTimeMs: 9 }));
+  assert.equal((await worker.fetch(withCookie(cookie), env)).status, 403);
+});
+
+test('email login: logout clears the cookie', async () => {
+  const env = loginEnv();
+  const res = await worker.fetch(post('/auth/logout', {}), env);
+  assert.match(res.headers.get('set-cookie'), /Max-Age=0/);
+});
+
+test('email login: cross-site and non-JSON requests to /auth and /admin are refused (CSRF)', async () => {
+  const env = loginEnv();
+  activeRecord(env, 'cust@example.test');
+  for (const path of ['/auth/request', '/auth/verify']) {
+    assert.equal((await worker.fetch(post(path, { email: 'cust@example.test', code: '123456' }, { Origin: 'https://evil.example' }), env)).status, 403, `${path} origin`);
+    assert.equal((await worker.fetch(post(path, { email: 'cust@example.test', code: '123456' }, { 'Sec-Fetch-Site': 'cross-site' }), env)).status, 403, `${path} fetch-site`);
+    const form = new Request(`https://gate.example.test${path}`, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: '{"email":"cust@example.test"}' });
+    assert.equal((await worker.fetch(form, env)).status, 403, `${path} content-type`);
+  }
+  assert.equal(email.sent.length, 0);
+  // same-origin works
+  assert.equal((await worker.fetch(post('/auth/request', { email: 'cust@example.test' }, { Origin: 'https://gate.example.test' }), env, mkCtx())).status, 200);
+  // admin
+  const adminCookie = await signIn(env, ADMIN);
+  const adminPost = (headers) => post('/admin/status', { email: 'z@example.test', status: 'active' }, { Cookie: adminCookie, ...headers });
+  assert.equal((await worker.fetch(adminPost({ Origin: 'https://evil.example' }), env)).status, 403);
+  assert.equal((await worker.fetch(adminPost({}), env)).status, 200);
+});
+
+test('email login, admin: needs an admin email AND a session signed in within 12 hours', async () => {
+  const env = loginEnv();
+  activeRecord(env, 'cust@example.test');
+  const custCookie = await signIn(env, 'cust@example.test');
+  const adminCookie = await signIn(env, ADMIN);
+  const body = { email: 'z@example.test', status: 'active' };
+  assert.equal((await worker.fetch(post('/admin/status', body, { Cookie: adminCookie }), env)).status, 200);
+  assert.equal((await worker.fetch(post('/admin/status', body, { Cookie: custCookie }), env)).status, 403);
+  assert.equal((await worker.fetch(post('/admin/status', body), env)).status, 401);
+  const stale = await createSessionToken(env, ADMIN, Math.floor(Date.now() / 1000) - 13 * 3600);
+  assert.equal((await worker.fetch(post('/admin/status', body, { Cookie: `__Host-bd_session=${stale}` }), env)).status, 401, 'a 13-hour-old admin session must sign in again');
+  // the same old session still works for ordinary app use
+  env.store.set('cust:owner@example.test', JSON.stringify({ status: 'active', eventTimeMs: 1 }));
+  assert.equal((await worker.fetch(withCookie(`__Host-bd_session=${stale}`), env)).status, 200);
+});
+
+test('email login: the sign-in page is locked down (CSP nonce, no framing, no caching) and has a fresh nonce each time', async () => {
+  const env = loginEnv();
+  const a = await worker.fetch(new Request('https://gate.example.test/login'), env);
+  const b = await worker.fetch(new Request('https://gate.example.test/login'), env);
+  assert.equal(a.status, 200);
+  const csp = a.headers.get('content-security-policy');
+  const nonce = csp.match(/script-src 'nonce-([^']+)'/)[1];
+  assert.ok((await a.text()).includes(`<script nonce="${nonce}">`));
+  assert.notEqual(nonce, b.headers.get('content-security-policy').match(/'nonce-([^']+)'/)[1]);
+  assert.match(csp, /frame-ancestors 'none'/);
+  assert.equal(a.headers.get('x-frame-options'), 'DENY');
+  assert.equal(a.headers.get('cache-control'), 'no-store');
+  // not available when email login is off
+  assert.equal((await worker.fetch(new Request('https://gate.example.test/login'), jwtEnv())).status, 401); // Access mode: just another gated path, no login page
+  assert.equal((await worker.fetch(post('/auth/request', { email: 'a@example.test' }), jwtEnv())).status, 404);
+});
+
+test('email login: refuses to run when misconfigured or when two lock systems are on at once', async () => {
+  const noSecret = loginEnv(); noSecret.AUTH_SECRET = 'short';
+  const noKey = loginEnv(); delete noKey.EMAIL_API_KEY;
+  const noBox = loginEnv(); delete noBox.LOGIN;
+  const both = loginEnv(); both.ACCESS_TEAM_DOMAIN = TEAM; both.ACCESS_APP_AUD = APP_AUD;
+  for (const [name, env] of Object.entries({ noSecret, noKey, noBox, both })) {
+    assert.notEqual(authMode(env), 'email', name);
+    const res = await worker.fetch(new Request('https://gate.example.test/'), env);
+    assert.equal(res.status, 503, name);
+  }
+  assert.equal(authMode(loginEnv()), 'email');
+});
+
+test('email login: session helpers reject non-strings and oversize input', async () => {
+  const env = loginEnv();
+  assert.equal(await verifySessionToken(env, null), null);
+  assert.equal(await verifySessionToken(env, 'x'.repeat(5000)), null);
+  const good = await createSessionToken(env, 'a@example.test');
+  assert.equal((await verifySessionToken(env, good)).email, 'a@example.test');
+});
+
+test('email login: webhooks and health keep working in email mode', async () => {
+  const env = loginEnv();
+  assert.equal((await worker.fetch(new Request('https://gate.example.test/health'), env)).status, 200);
+  const raw = '{"type":"x"}';
+  assert.equal((await worker.fetch(new Request('https://gate.example.test/webhook/stripe', { method: 'POST', headers: { 'Stripe-Signature': stripeSig(raw) }, body: raw }), env)).status, 200);
+});
+
+test('wrangler.jsonc declares the login Durable Object and ships no secrets', async () => {
+  const cfg = await readConfig();
+  assert.deepEqual(cfg.durable_objects.bindings, [{ name: 'LOGIN', class_name: 'LoginBox' }]);
+  assert.deepEqual(cfg.migrations[0].new_sqlite_classes, ['LoginBox']);
+  assert.equal(cfg.vars.AUTH_SECRET, undefined);
+  assert.equal(cfg.vars.EMAIL_API_KEY, undefined);
+  assert.equal(cfg.vars.AUTH_MODE, '');
 });

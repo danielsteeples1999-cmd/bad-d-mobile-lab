@@ -14,6 +14,10 @@
 //     bypasses Access, or a misconfigured Access policy, cannot forge an identity.
 //   - With no ACCESS_TEAM_DOMAIN the Worker refuses everything (503), except in local tests where
 //     ALLOW_UNVERIFIED_ACCESS_HEADER=1 reads the plain header. That flag must never be set in wrangler.jsonc.
+//   - ALTERNATIVELY (AUTH_MODE=email, no Cloudflare Access): customers sign in with a 6-digit code emailed to
+//     them. Codes live in a Durable Object per email (strictly serialised: 5 tries per code, 5 codes per hour,
+//     10 minute life, single use, stored only as an HMAC). A signed 14-day session cookie follows. Codes are only
+//     ever emailed to addresses with an access record (or an admin), and the answer never says which.
 //   - No record means DENY. Unknown, malformed or stale data never grants access.
 //   - A webhook is only a TRIGGER. The Worker verifies it with PayPal, then reads the subscription's
 //     current status from PayPal and writes that. Payload fields are never trusted for the decision.
@@ -30,11 +34,15 @@ const enc = new TextEncoder();
 const DEFAULT_PAYPAL_API = 'https://api-m.sandbox.paypal.com'; // sandbox unless PAYPAL_API_BASE says live
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname;
 
     if (path === '/health') return json({ ok: true });
+    if (path === '/login' && request.method === 'GET' && authMode(env) === 'email') return loginPage();
+    if (path === '/auth/request' && request.method === 'POST') return authRequest(request, env, ctx);
+    if (path === '/auth/verify' && request.method === 'POST') return authVerify(request, env);
+    if (path === '/auth/logout' && request.method === 'POST') return authLogout(request, env);
     if (path === '/webhook/paypal' && request.method === 'POST') return paypalWebhook(request, env);
     if (path === '/webhook/stripe' && request.method === 'POST') return stripeWebhook(request, env);
     if (path === '/admin/status' && request.method === 'POST') return adminStatus(request, env);
@@ -42,7 +50,12 @@ export default {
 
     // Everything else is the app, and needs a verified identity and an entitlement.
     const id = await identityOf(request, env, 'app');
-    if (!id.email) return json({ error: id.status === 503 ? 'identity unavailable' : 'sign in required' }, id.status);
+    if (!id.email) {
+      if (id.status === 401 && authMode(env) === 'email' && request.method === 'GET' && (request.headers.get('Accept') || '').includes('text/html')) {
+        return new Response(null, { status: 302, headers: { Location: '/login', 'Cache-Control': 'no-store' } });
+      }
+      return json({ error: id.status === 503 ? 'identity unavailable' : 'sign in required' }, id.status);
+    }
     const email = id.email;
 
     const record = await readRecord(env, email);
@@ -139,19 +152,247 @@ export async function verifyAccessJwt(token, env, aud, nowMs = Date.now()) {
   return { ok: true, email };
 }
 
-// scope 'app' = customers (one Access application), 'admin' = the admin routes (a different Access application).
+// Which login system is on. Exactly one, or the Worker refuses everything.
+export function authMode(env) {
+  const email = env.AUTH_MODE === 'email';
+  const access = Boolean(env.ACCESS_TEAM_DOMAIN);
+  if (email && access) return 'conflict'; // two lock systems at once is a mistake, not a feature
+  if (access) return 'access';
+  if (email) {
+    const ready = typeof env.AUTH_SECRET === 'string' && env.AUTH_SECRET.length >= 32 && env.LOGIN && env.EMAIL_FROM && env.EMAIL_API_KEY;
+    return ready ? 'email' : 'misconfigured';
+  }
+  return env.ALLOW_UNVERIFIED_ACCESS_HEADER === '1' ? 'dev' : 'none';
+}
+
+// scope 'app' = customers, 'admin' = the admin routes.
+// Access mode: a different Access application for each. Email mode: an admin session must be recent (re-login every 12 h).
 async function identityOf(request, env, scope) {
-  if (env.ACCESS_TEAM_DOMAIN) {
+  const mode = authMode(env);
+  if (mode === 'access') {
     const aud = scope === 'admin' ? env.ACCESS_ADMIN_AUD : env.ACCESS_APP_AUD;
     if (!aud) return { status: 503 }; // half-configured: refuse rather than guess
     const r = await verifyAccessJwt(request.headers.get('Cf-Access-Jwt-Assertion'), env, aud);
     return r.ok ? { email: r.email } : { status: r.status };
   }
-  if (env.ALLOW_UNVERIFIED_ACCESS_HEADER === '1') { // local tests only
+  if (mode === 'email') {
+    const sess = await sessionOf(request, env);
+    if (!sess) return { status: 401 };
+    if (scope === 'admin' && Date.now() / 1000 - sess.iat > ADMIN_SESSION_S) return { status: 401 };
+    return { email: sess.email };
+  }
+  if (mode === 'dev') { // local tests only
     const email = normaliseEmail(request.headers.get('Cf-Access-Authenticated-User-Email'));
     return email ? { email } : { status: 401 };
   }
-  return { status: 503 }; // not configured: refuse everything
+  return { status: 503 }; // not configured, misconfigured or conflicting: refuse everything
+}
+
+// ---- Built-in email login (AUTH_MODE=email) -----------------------------------
+
+const COOKIE = '__Host-bd_session';
+const SESSION_S = 14 * 86400; // a session lasts 14 days
+const ADMIN_SESSION_S = 12 * 3600; // admin routes need a session signed in within the last 12 hours
+const CODE_TTL_MS = 10 * 60 * 1000;
+const MAX_ATTEMPTS = 5; // wrong guesses per code
+const MAX_CODES_PER_HOUR = 5; // per email
+const HOUR_MS = 3600 * 1000;
+
+const toB64url = (str) => btoa(String.fromCharCode(...enc.encode(str))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+async function sha256Hex(text) {
+  const d = await crypto.subtle.digest('SHA-256', enc.encode(text));
+  return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+// Same-site checks for every state-changing browser route. A page on another site cannot make a browser send these.
+function originOk(request) {
+  const origin = request.headers.get('Origin');
+  if (origin && origin !== new URL(request.url).origin) return false;
+  if (request.headers.get('Sec-Fetch-Site') === 'cross-site') return false;
+  return true;
+}
+const isJsonRequest = (request) => (request.headers.get('Content-Type') || '').toLowerCase().startsWith('application/json');
+
+function isAdminEmail(env, email) {
+  return (env.ADMIN_EMAILS || '').split(',').map((e) => normaliseEmail(e)).filter(Boolean).includes(email);
+}
+
+// Session token: base64url(JSON) + "." + HMAC. Stateless: expiry and SESSION_EPOCH (rotate it to sign everyone out) are checked on use.
+export async function createSessionToken(env, email, nowS = Math.floor(Date.now() / 1000)) {
+  const payload = toB64url(JSON.stringify({ e: email, i: nowS, x: nowS + SESSION_S, v: String(env.SESSION_EPOCH || '1') }));
+  return `${payload}.${await hmacHex(env.AUTH_SECRET, `sess.${payload}`)}`;
+}
+
+export async function verifySessionToken(env, token, nowS = Math.floor(Date.now() / 1000)) {
+  if (typeof token !== 'string' || token.length > 1024) return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  if (!timingSafeEqual(await hmacHex(env.AUTH_SECRET, `sess.${parts[0]}`), parts[1])) return null;
+  let p;
+  try { p = b64urlToJson(parts[0]); } catch { return null; }
+  const email = normaliseEmail(p && p.e);
+  if (!email || !Number.isFinite(p.x) || !Number.isFinite(p.i) || p.x < nowS || p.v !== String(env.SESSION_EPOCH || '1')) return null;
+  return { email, iat: p.i };
+}
+
+async function sessionOf(request, env) {
+  const raw = request.headers.get('Cookie') || '';
+  for (const part of raw.split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0 && part.slice(0, i).trim() === COOKIE) return verifySessionToken(env, part.slice(i + 1).trim());
+  }
+  return null;
+}
+
+const cookieHeader = (value, maxAge) => `${COOKIE}=${value}; Path=/; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=Lax`;
+
+function randomCode() {
+  const buf = new Uint32Array(1);
+  do { crypto.getRandomValues(buf); } while (buf[0] >= 4294000000); // reject the top sliver so every code is equally likely
+  return String(buf[0] % 1000000).padStart(6, '0');
+}
+
+// One Durable Object per email. It serialises everything for that address, so parallel guesses cannot beat the attempt limit.
+export class LoginBox {
+  constructor(state, env) {
+    this.state = state;
+    this.env = env;
+    this.queue = Promise.resolve();
+  }
+
+  fetch(request) {
+    const run = this.queue.then(() => this.handle(request));
+    this.queue = run.catch(() => {});
+    return run;
+  }
+
+  async handle(request) {
+    let body;
+    try { body = await request.json(); } catch { return json({ error: 'bad json' }, 400); }
+    const path = new URL(request.url).pathname;
+    const now = Number.isFinite(body.now) ? body.now : Date.now();
+    const email = normaliseEmail(body.email);
+    if (!email) return json({ error: 'bad email' }, 400);
+    if (path === '/request') return json(await this.requestCode(email, now));
+    if (path === '/verify') return json(await this.verifyCode(email, String(body.code || ''), now));
+    return json({ error: 'not found' }, 404);
+  }
+
+  async requestCode(email, now) {
+    const st = this.state.storage;
+    let rl = (await st.get('rl')) || { start: now, count: 0 };
+    if (now - rl.start >= HOUR_MS) rl = { start: now, count: 0 };
+    if (rl.count >= MAX_CODES_PER_HOUR) return { limited: true };
+    rl.count += 1;
+    await st.put('rl', rl);
+    const code = randomCode();
+    // A new code replaces the old one, and stores only an HMAC of it.
+    await st.put('code', { hash: await hmacHex(this.env.AUTH_SECRET, `code.${email}.${code}`), exp: now + CODE_TTL_MS, attempts: 0 });
+    return { code };
+  }
+
+  async verifyCode(email, code, now) {
+    const st = this.state.storage;
+    const rec = await st.get('code');
+    if (!rec) return { ok: false };
+    if (now > rec.exp || rec.attempts >= MAX_ATTEMPTS) { await st.delete('code'); return { ok: false }; }
+    rec.attempts += 1;
+    await st.put('code', rec); // the guess is counted BEFORE it is checked
+    const given = await hmacHex(this.env.AUTH_SECRET, `code.${email}.${code}`);
+    if (/^\d{6}$/.test(code) && timingSafeEqual(rec.hash, given)) { await st.delete('code'); return { ok: true }; }
+    if (rec.attempts >= MAX_ATTEMPTS) await st.delete('code');
+    return { ok: false };
+  }
+}
+
+async function boxCall(env, email, path, payload) {
+  const stub = env.LOGIN.get(env.LOGIN.idFromName(await sha256Hex(email)));
+  const res = await stub.fetch(new Request(`https://login-box${path}`, { method: 'POST', body: JSON.stringify({ ...payload, email }) }));
+  return res.json();
+}
+
+async function sendLoginEmail(env, to, code) {
+  const res = await fetch(env.EMAIL_API_URL || 'https://api.resend.com/emails', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${env.EMAIL_API_KEY}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      from: env.EMAIL_FROM,
+      to: [to],
+      subject: 'Your BAD-D sign-in code',
+      text: `Your BAD-D sign-in code is ${code}\n\nIt works for 10 minutes. If you did not ask for it, you can ignore this email.`,
+    }),
+  });
+  if (!res.ok) throw new Error(`email provider ${res.status}`);
+}
+
+// Always the same answer, whether or not the address has access, and the real work runs after the answer is sent
+// (so the response time does not reveal who is a customer). Codes go only to people with a record, or admins.
+async function authRequest(request, env, ctx) {
+  if (authMode(env) !== 'email') return json({ error: 'not available' }, 404);
+  if (!originOk(request) || !isJsonRequest(request)) return json({ error: 'bad request' }, 403);
+  let body;
+  try { body = await request.json(); } catch { return json({ error: 'bad request' }, 400); }
+  const email = normaliseEmail(body && body.email);
+  if (!email) return json({ error: 'Enter a valid email address.' }, 400);
+  const work = (async () => {
+    try {
+      if (!(allowsAccess(await readRecord(env, email)) || isAdminEmail(env, email))) return;
+      const r = await boxCall(env, email, '/request', { now: Date.now() });
+      if (r.code) await sendLoginEmail(env, email, r.code);
+    } catch (err) {
+      console.error('sign-in email failed:', err && err.message); // never shown to the visitor
+    }
+  })();
+  if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(work); else await work;
+  return json({ ok: true, message: 'If that email has access, a sign-in code is on its way. It works for 10 minutes.' });
+}
+
+async function authVerify(request, env) {
+  if (authMode(env) !== 'email') return json({ error: 'not available' }, 404);
+  if (!originOk(request) || !isJsonRequest(request)) return json({ error: 'bad request' }, 403);
+  let body;
+  try { body = await request.json(); } catch { return json({ error: 'bad request' }, 400); }
+  const email = normaliseEmail(body && body.email);
+  const code = typeof (body && body.code) === 'string' ? body.code.trim() : '';
+  if (!email || !/^\d{6}$/.test(code)) return json({ error: 'That code is wrong or has expired.' }, 401);
+  const r = await boxCall(env, email, '/verify', { now: Date.now(), code });
+  if (!r.ok) return json({ error: 'That code is wrong or has expired.' }, 401);
+  const token = await createSessionToken(env, email);
+  return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Set-Cookie': cookieHeader(token, SESSION_S) } });
+}
+
+async function authLogout(request, env) {
+  if (!originOk(request)) return json({ error: 'bad request' }, 403);
+  return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Set-Cookie': cookieHeader('', 0) } });
+}
+
+function loginPage() {
+  const nonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))));
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign in</title>
+<style>body{font:16px/1.5 system-ui,sans-serif;max-width:24rem;margin:12vh auto;padding:0 1rem;color:#111}label{display:block;margin:1rem 0 .25rem}input,button{font:inherit;padding:.6rem;width:100%;box-sizing:border-box}button{margin-top:1rem;cursor:pointer}#msg{margin-top:1rem;min-height:1.5rem}.err{color:#b00020}</style></head>
+<body><h1>Sign in</h1>
+<form id="f1"><label for="email">Email address</label><input id="email" type="email" autocomplete="email" required><button type="submit">Send me a code</button></form>
+<form id="f2" hidden><label for="code">6-digit code from your email</label><input id="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required><button type="submit">Sign in</button></form>
+<p id="msg" role="status" aria-live="polite"></p>
+<script nonce="${nonce}">
+const $=(id)=>document.getElementById(id);
+const say=(t,bad)=>{$('msg').textContent=t;$('msg').className=bad?'err':''};
+async function post(path,body){const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});let j={};try{j=await r.json()}catch(e){}return{ok:r.ok,j}}
+$('f1').addEventListener('submit',async(e)=>{e.preventDefault();say('Sending...');const r=await post('/auth/request',{email:$('email').value});if(!r.ok){say(r.j.error||'Something went wrong.',true);return}say(r.j.message);$('f2').hidden=false;$('code').focus()});
+$('f2').addEventListener('submit',async(e)=>{e.preventDefault();say('Checking...');const r=await post('/auth/verify',{email:$('email').value,code:$('code').value});if(!r.ok){say(r.j.error||'Something went wrong.',true);return}location.href='/'});
+</script></body></html>`;
+  return new Response(html, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Content-Security-Policy': `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+      'X-Frame-Options': 'DENY',
+      'Referrer-Policy': 'no-referrer',
+      'X-Content-Type-Options': 'nosniff',
+    },
+  });
 }
 
 // ---- records -------------------------------------------------------------
@@ -492,6 +733,7 @@ async function stripeWebhook(request, env) {
 
 // Admin routes need an identity verified against the ADMIN Access application, and an email on ADMIN_EMAILS.
 async function adminOf(request, env) {
+  if (!originOk(request) || !isJsonRequest(request)) return { response: json({ error: 'bad request' }, 403) };
   const id = await identityOf(request, env, 'admin');
   if (!id.email) return { response: json({ error: id.status === 503 ? 'identity unavailable' : 'sign in required' }, id.status) };
   const allowed = (env.ADMIN_EMAILS || '').split(',').map((s) => normaliseEmail(s)).filter(Boolean);

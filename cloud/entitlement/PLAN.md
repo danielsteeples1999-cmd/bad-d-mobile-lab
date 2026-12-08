@@ -10,12 +10,13 @@ restore one customer at any time. Monthly version upgrades must not reset anyone
 | File | Purpose |
 |---|---|
 | `src/index.js` | The Worker: gate, PayPal webhook, admin status, admin link |
-| `test/entitlement.test.mjs` | 70 unit tests (KV, assets, PayPal, Stripe and Cloudflare's keys faked) |
+| `test/entitlement.test.mjs` | 96 unit tests (KV, assets, PayPal, Stripe, Cloudflare's keys, the email provider and the login box faked) |
 | `test/e2e.mjs` | 60 checks in the REAL local runtime (`wrangler dev`), with real signed Access tokens, against fake PayPal, Stripe and Cloudflare-keys servers |
+| `test/e2e-login.mjs` | 36 checks of the built-in email login in the REAL local runtime: a real SQLite Durable Object, a fake email provider |
 | `wrangler.jsonc` | KV binding, assets in `app/`, `workers_dev` off, PayPal settings (sandbox by default) |
 | `app/index.html` | Placeholder. Replace with each monthly build |
 
-Run: `npm test` (70/70), `npm run e2e` (60/60), `npm run check` (wrangler 4.162.0 dry-run build).
+Run: `npm test` (96/96), `npm run e2e` (96/96: Access suite 60 + login suite 36), `npm run check` (wrangler 4.162.0 dry-run build).
 
 The e2e run found a real bug the unit tests missed: Cloudflare serves a file that exists in `app/` BEFORE the
 Worker runs, so `GET /` gave the app to anyone. Fixed with `run_worker_first: true`. Tests were checked to
@@ -127,7 +128,53 @@ payments ([Stripe Google Pay](https://docs.stripe.com/google-pay)), but the supp
 methods not supported in Checkout subscription mode that I could not read. Test Google Pay in a Stripe test-mode
 Checkout subscription before promising it.
 
-## Access setup (important: two applications)
+## Choose ONE lock: Cloudflare Access, or the built-in email login
+Set exactly one. If both are on, or the chosen one is half-configured, the Worker answers 503 to everything.
+
+| | A. Cloudflare Access | B. Built-in email login |
+|---|---|---|
+| Setting | `ACCESS_TEAM_DOMAIN` + two AUD tags | `AUTH_MODE` = `email` |
+| Cost | free to 50 users, then about $7 per user per month (forum reports; check live pricing) | no per-customer fee; you pay an email provider for the sign-in emails |
+| Who runs the login | Cloudflare | this Worker (more code that is yours to trust) |
+| Needs | Zero Trust account, 3 Access applications | an email provider with a verified sending domain, 2 secrets |
+
+### B. How the built-in email login works
+1. The customer enters their email at `/login`. **A code is only emailed to an address that has an access record
+   (active, grace or ending) or is an admin.** Every other address gets the same answer and no email, so the form
+   can't be used to spam strangers or to find out who your customers are. The sending happens after the answer is
+   returned, so response time doesn't give it away either.
+2. The code is 6 digits, from the platform's secure random source, valid 10 minutes, **single use**, and stored only as
+   an HMAC. A newer code replaces the older one.
+3. **Limits live in a Durable Object, one per email address**, which handles that address's requests strictly one at
+   a time, so parallel guessing can't beat them: **5 wrong guesses kills the code; 5 codes per hour per email.**
+   (A Worker plus KV could not promise this: KV is eventually consistent.)
+4. A correct code sets a signed session cookie: `__Host-` prefix, `HttpOnly`, `Secure`, `SameSite=Lax`, 14 days. The
+   cookie is an HMAC-signed token (`AUTH_SECRET`). Changing `SESSION_EPOCH` signs everyone out at once.
+5. **A session is not an entitlement.** Every request still checks the customer's record, so a suspended customer is
+   cut off immediately even with a valid cookie.
+6. **Admin routes need an admin email and a session signed in within the last 12 hours** (older ones must sign in again).
+7. **Cross-site protection:** every `/auth/*` and `/admin/*` POST must be JSON, same-origin (an `Origin` or
+   `Sec-Fetch-Site: cross-site` from another site is refused).
+8. The login page sends a per-response CSP nonce, no framing, no caching.
+
+**Known limits of B (honest):**
+- **Logout is client-side.** The cookie is cleared, but a stolen cookie stays valid until it expires (14 days) or you
+  change `SESSION_EPOCH`. Suspending the customer's record still blocks it at once.
+- **Someone can annoy a customer.** Anyone who knows a customer's email can ask for codes (up to 5 an hour) and burn
+  guesses on them, which can make that customer's next sign-in fail for a while. They cannot get in. Customers already
+  signed in are unaffected. Add a Cloudflare rate-limiting rule on `/auth/request` for a per-IP limit (the Worker
+  limits per email, not per IP).
+- **An admin is whoever can read the admin mailbox**, plus a fresh code within 12 hours. Use a mailbox with its own
+  two-step sign-in.
+- **Email deliverability is now your problem:** sender domain verified (SPF and DKIM from your provider) or codes land
+  in spam.
+- **Cloudflare's own email sending** is another option (a Workers binding; public beta; the free plan only sends to
+  verified addresses, sending to anyone needs Workers Paid; see
+  [Cloudflare Email Service](https://developers.cloudflare.com/email-service/)). The Worker uses a plain HTTP email API in
+  the Resend style ([Resend send email](https://resend.com/docs/api-reference/emails/send-email)); a Cloudflare adapter is a
+  small change if you prefer it.
+
+## Access setup (option A; important: two applications)
 Cloudflare Access sends a one-time PIN only to an address that a policy allows
 ([OTP docs](https://developers.cloudflare.com/cloudflare-one/integrations/identity-providers/one-time-pin/)).
 We cannot list every customer's email in Access, so:

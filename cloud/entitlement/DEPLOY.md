@@ -10,13 +10,18 @@ You need:
 - **Node 22** and this repo on a computer. Check: `node -v` shows v22.
 - Your **admin email address** (the one you will sign in with).
 
-**Cost warning (Cloudflare Access).** Access is free for up to 50 users, and forum reports say the paid plan is
+**Choose your lock.** There are two ways for customers to sign in. **Option A: Cloudflare Access** (step 5A) is
+simplest but has a per-user cost after 50 users. **Option B: the built-in email login** (step 5B) has no per-customer
+fee: customers get a 6-digit code by email. Pick ONE; the Worker refuses to run if both are on. See `PLAN.md`
+"Choose ONE lock". The rest of this guide marks which steps belong to which option.
+
+**Cost warning (Cloudflare Access, option A only).** Access is free for up to 50 users, and forum reports say the paid plan is
 about $7 per user per month beyond that, for every seat
 ([Cloudflare Zero Trust pricing](https://www.cloudflare.com/plans/sase-zero-trust.md),
 [community thread](https://community.cloudflare.com/t/what-happens-when-you-go-over-the-free-plan/806187)).
 Every customer who signs in counts as a user. So this setup is fine for your first 50 customers, but at scale it
 could cost as much as the subscription. Check the live pricing page first. If you expect more than 50 customers,
-tell me: the fix is to replace Access with an email-code login built into the Worker.
+choose option B.
 
 ## 1. Get the code and prove it works on your machine
 ```
@@ -46,7 +51,7 @@ In `wrangler.jsonc`:
 
 Put the current build of the app at `app/index.html` (it is a placeholder now).
 
-## 5. Set up Cloudflare Access BEFORE you deploy (this is the lock)
+## 5A. Option A: set up Cloudflare Access BEFORE you deploy (this is the lock)
 The Worker trusts the email Cloudflare Access puts on each request. If the Worker were public without Access,
 anyone could fake that email. So build the lock first. In the Cloudflare dashboard open **Zero Trust**
 (menu names move around, so use search if you do not see them):
@@ -71,6 +76,27 @@ anyone could fake that email. So build the lock first. In the Cloudflare dashboa
    ```
    Until all three are set the Worker refuses everything with a 503, which is the safe default.
 
+## 5B. Option B: set up the built-in email login (instead of 5A)
+1. **An email provider.** The Worker sends the code through an email API in the Resend style. Create an account, add your
+   sending domain and add the DNS records the provider shows you (SPF and DKIM). Wait until it says the domain is
+   **verified**: until then, codes may not arrive. Create an API key.
+2. **Settings** in `wrangler.jsonc` `vars` (leave all three `ACCESS_*` values empty):
+   ```
+   "AUTH_MODE": "email",
+   "EMAIL_FROM": "BAD-D <login@yourdomain.com>",    // an address on the verified domain
+   "ADMIN_EMAILS": "you@yourdomain.com",
+   ```
+   If your provider's API address is not Resend's, also set `EMAIL_API_URL` (a variable, not in the file by default).
+3. **Two secrets** (you paste each value when asked):
+   ```
+   openssl rand -base64 48        # prints a long random string: copy it
+   npx wrangler secret put AUTH_SECRET
+   npx wrangler secret put EMAIL_API_KEY
+   ```
+4. **Rate limit (recommended).** In the Cloudflare dashboard add a rate-limiting rule on the path `/auth/request` (for
+   example, a handful of requests per minute per IP). The Worker already limits per email address, not per IP.
+5. The Durable Object that holds the codes is created for you by the first deploy (the migration is in `wrangler.jsonc`).
+
 ## 6. First deploy
 ```
 npx wrangler deploy
@@ -89,12 +115,23 @@ signed token itself, so a forged header is refused even if the Access lock were 
 stop and tell me. If you see `identity unavailable` (503), the three values in step 5.4 are missing or wrong
 (for example the team domain still has `https://`, or an AUD tag was copied from the wrong application).
 
-**STOP check C (the signed token works).** Sign in through the browser and load the app (after the dummy
+**If you chose option B, use these checks instead of A, B and C:**
+- **B-1 (the lock holds).** In a private window open `https://app.yourdomain.com`: you must land on the sign-in page, not the app.
+  From the command line, `curl -i https://app.yourdomain.com/` must return `401 sign in required`.
+- **B-2 (a forged header does nothing).** The `curl` with `Cf-Access-Authenticated-User-Email` below must return 401.
+- **B-3 (no email to strangers).** On the sign-in page enter an address that is NOT yours or a customer's: you get the
+  normal "a code is on its way" message and **no email arrives**. Then enter your admin email: the code arrives within a
+  minute (check spam). If it never arrives, the provider's domain is not verified or `EMAIL_FROM` is wrong: look at
+  `npx wrangler tail` for "sign-in email failed".
+- **B-4 (sign in).** Enter the code: you are signed in. The app is refused (`access not active`) because you have no
+  customer record yet: correct. Step 7 fixes that.
+
+**STOP check C (the signed token works; option A only).** Sign in through the browser and load the app (after the dummy
 customer in step 7). If a signed-in browser gets `sign in required` or `identity unavailable`, the team domain or
 the App AUD tag is wrong. `npx wrangler tail` shows each request while you test.
 
 ## 7. Prove the email login with a dummy customer (no payments yet)
-Sign in at your hostname with a code sent to your admin email. You are refused ("access not active"): correct,
+Sign in at your hostname (option A: Access sends the code; option B: the sign-in page sends it). You are refused ("access not active"): correct,
 you have no record. Now grant yourself access by hand (this writes to the live KV, so note `--remote`):
 ```
 npx wrangler kv key put "cust:you@yourdomain.com" '{"status":"active","eventTimeMs":1,"reason":"manual test"}' --binding ENTITLEMENTS --remote
@@ -156,6 +193,14 @@ npx wrangler deploy
 ```
 Customers' access carries over (it is in KV, not in the build). If a build is bad: `npx wrangler rollback`.
 
+## Using the admin switch with option B (it is a browser session, not an Access login)
+Sign in with your admin email, then open your browser's developer tools console on the site and run, for example:
+```
+fetch('/admin/status',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:'customer@example.com',status:'suspended',hold:true,reason:'manual'})}).then(r=>r.json()).then(console.log)
+```
+(status can be `active`, `grace` or `suspended`; `/admin/link` takes `{email, subscriptionId}`.) An admin session older than 12 hours is
+refused: sign in again. The command-line method below always works.
+
 ## Emergency: cut one customer off now
 ```
 npx wrangler kv key put "cust:customer@example.com" '{"status":"suspended","eventTimeMs":9999999999999,"hold":true,"reason":"manual"}' --binding ENTITLEMENTS --remote
@@ -163,5 +208,6 @@ npx wrangler kv key put "cust:customer@example.com" '{"status":"suspended","even
 `hold: true` stops a later payment event from restoring them. To restore, write the same key with `"status":"active"`.
 
 ## Known gaps to close before many customers
-- **Access seat cost** above 50 customers (see the warning at the top).
+- **Access seat cost** above 50 customers (option A only; option B has none).
+- **Option B logout** only clears the browser's cookie; to end every session at once change `SESSION_EPOCH`.
 - **Real PayPal and Stripe field names** are only tested against fakes. Step 10 settles them.

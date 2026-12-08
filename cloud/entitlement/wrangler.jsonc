@@ -8,10 +8,18 @@
   // Add your own hostname before deploying (the domain must be on Cloudflare), see DEPLOY.md step 4:
   // "routes": [{ "pattern": "app.YOURDOMAIN.com", "custom_domain": true }],
   "preview_urls": false,
+  // Built-in email login (AUTH_MODE=email): one Durable Object per email holds its sign-in code and counters.
+  "durable_objects": { "bindings": [{ "name": "LOGIN", "class_name": "LoginBox" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["LoginBox"] }],
   "kv_namespaces": [{ "binding": "ENTITLEMENTS", "id": "REPLACE_WITH_KV_NAMESPACE_ID" }],
   "assets": { "directory": "./app", "binding": "ASSETS", "run_worker_first": true },
   "vars": {
     "ADMIN_EMAILS": "",
+    // Choose ONE lock: "email" (built-in email login, no Cloudflare Access) or leave empty and use Access below.
+    "AUTH_MODE": "",
+    "EMAIL_FROM": "",          // e.g. "BAD-D <login@yourdomain.com>" (a sender your email provider has verified)
+    "SESSION_EPOCH": "1",      // change this number to sign everybody out
+    // Secrets (never here): `wrangler secret put AUTH_SECRET` (32+ random characters) and `wrangler secret put EMAIL_API_KEY`.
     // Cloudflare Access (DEPLOY.md step 5). Until these are set the Worker refuses everything (503).
     // Team domain WITHOUT https://, e.g. "yourteam.cloudflareaccess.com". The AUD tags are on each Access application's page.
     "ACCESS_TEAM_DOMAIN": "",
