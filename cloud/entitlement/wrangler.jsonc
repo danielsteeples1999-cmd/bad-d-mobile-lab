@@ -5,6 +5,8 @@
   "main": "src/index.js",
   "compatibility_date": "2026-11-01",
   "workers_dev": false,
+  // Add your own hostname before deploying (the domain must be on Cloudflare), see DEPLOY.md step 4:
+  // "routes": [{ "pattern": "app.YOURDOMAIN.com", "custom_domain": true }],
   "preview_urls": false,
   "kv_namespaces": [{ "binding": "ENTITLEMENTS", "id": "REPLACE_WITH_KV_NAMESPACE_ID" }],
   "assets": { "directory": "./app", "binding": "ASSETS", "run_worker_first": true },
