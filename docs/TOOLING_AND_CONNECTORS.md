@@ -130,3 +130,23 @@ Safety boundary:
 - Do not target the private production repo.
 - Do not install dependencies, edit test configuration, add GitHub Actions, or deploy without a separately approved public-lab change.
 - Do not claim Playwright is installed or tested until the user-side Claude Code session confirms it.
+
+
+## Pre-Playwright readiness check — 2026-12-17
+
+- Public lab repository confirmed: `danielsteeples1999-cmd/bad-d-mobile-lab`; default branch `main`; visibility `public`; repo is not archived.
+- Existing `TOOL_QUALITY_STANDARD.md` already defines the quality gate and explicitly names Playwright and Vitest as candidates. Do not create a duplicate test framework or duplicate the tool contract.
+- GitHub code search on the default branch found no `vitest.config` or `playwright.config` matches. This is a search result, not proof that no tests or configs exist; the repository file tree still needs a direct inventory before adding dependencies.
+- Root `package.json` lookup returned 404. Treat this as “not found at repository root”, not proof that no nested package exists.
+- `CLAUDE_EXECUTIVE_BRAIN.md` already gives a priority order: mobile startup reliability, runtime failure reproduction, RAM/chopping/crash behaviour, memory lifetime, adaptive scan governor, then checkpoint/recovery and audio stability. First smoke tests should follow that order rather than testing random UI features.
+- Context7 status is CONNECTED and TESTED in ChatGPT. It successfully resolved MDN and retrieved Web Audio API guidance. Documentation retrieval only; BAD-D code has not been tested or changed by Context7.
+
+### Next low-friction execution plan
+
+1. While Claude is unavailable, use GitHub and read-only inspection to inventory the public lab's actual HTML entry points and existing test assets.
+2. Prepare a small, ordered smoke-test checklist and expected evidence format; do not add packages or workflows yet.
+3. When Claude is available, install the Playwright MCP browser interface, validate it on the public TodoMVC demo, then run a first read-only inspection of the public BAD-D lab.
+4. Only after the repository inventory, choose whether Playwright Test, Vitest, or a lightweight standalone harness is the smallest correct test runner.
+5. Feed failures into Context7 for API guidance, preserve fixes and test evidence in GitHub, and later connect PostHog only after approval and a privacy-safe instrumentation plan.
+
+No application code, dependencies, workflows, production files, deployments, or paid runs were changed in this readiness check.
