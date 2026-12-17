@@ -24,15 +24,19 @@ Safety:
 
 ## Next candidate: Context7
 
-Recommendation: HIGH PRIORITY for the coding-agent environment (especially Claude Code). It supplies current, version-specific library/framework documentation during implementation, reducing stale API assumptions and avoidable rework.
+Recommendation: HIGH PRIORITY. Context7 supplies current, version-specific library/framework documentation during implementation, reducing stale API assumptions and avoidable rework.
 
-Official setup:
+ChatGPT:
+- Context7 plugin is available in the connector directory and a connection suggestion has been sent.
+- State: AVAILABLE / CONNECTION REQUESTED; NOT YET CONNECTED or tested. User approval is required.
+
+Claude Code alternative:
 - Guided setup: `npx ctx7@latest setup`
-- Claude Code official plugin option: `/plugin install context7@claude-plugins-official`
+- Official Claude Code plugin option: `/plugin install context7@claude-plugins-official`
 - Hosted MCP endpoint: `https://mcp.context7.com/mcp`
 - Official instructions: https://context7.com/docs/installation
 
-Setup requires user-side OAuth approval. Do not claim installed until Claude Code reports it connected. The hosted endpoint can avoid local Node setup where supported. Context7 is a documentation lookup tool, not a code-quality scanner or test runner.
+Setup requires user-side OAuth approval. Do not claim installed until the relevant client reports it connected. Context7 is a documentation lookup tool, not a code-quality scanner or test runner.
 
 ## Next engineering-test gap
 
