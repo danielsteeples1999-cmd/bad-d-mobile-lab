@@ -45,3 +45,22 @@ Playwright MCP remains the higher-value follow-up for repeatable browser regress
 ## Evidence boundary
 
 This record documents only the connection and tests actually performed on 2026-12-17. No BAD-D source code was changed by these checks. No private production repository was accessed or modified.
+
+
+## Context7 — connected and tested
+
+Status:
+- Installed/connected: YES (ChatGPT connector tools available in this session).
+- Tested: YES — library resolution and documentation retrieval both succeeded.
+- Test target: MDN Web Docs, library ID `/mdn/content`.
+- Test question: current browser Web Audio API guidance for AudioContext, AnalyserNode, FFT/frequency analysis, and autoplay/user-gesture handling.
+- Evidence returned: AudioContext may begin suspended and should be resumed from a user gesture; AnalyserNode exposes configurable FFT size, decibel range, and smoothing; MDN also documents interrupted AudioContext recovery in iOS Safari.
+- BAD-D value: current browser API references for audio capture/analysis and compatibility-sensitive implementation decisions. This helps avoid stale API assumptions but does not test BAD-D's own implementation.
+- Limitation: documentation retrieval only; no source code was changed or tested.
+
+Next action: use Context7 when implementing or reviewing browser APIs, audio libraries, frameworks, or SDKs. Resolve the library/version first, then retrieve documentation for the specific API being changed.
+
+## Current next-tool selection
+
+- Playwright MCP remains the best next engineering capability for repeatable browser regression testing. It is not installed or verified in this ChatGPT session; likely setup is in the development environment.
+- Searching for easy-install code-quality/security integrations next. Prefer a low-friction connector that can inspect a repository without requiring a paid hosted deployment. No candidate is approved or installed by this note.
