@@ -82,3 +82,51 @@ Official references:
 - https://posthog.com/faq
 
 Decision: PostHog is the easiest useful next connector found in the current directory. It is an observability/feedback layer, not a substitute for Playwright, static security scanning, or source-control evidence.
+
+
+## Playwright — next engineering tool
+
+Evaluation date: 2026-12-17.
+
+Status:
+- Official Playwright project and documentation checked: YES.
+- ChatGPT connector/plugin found: NO in the plugin search performed.
+- Installed in Claude Code or BAD-D repository: NOT VERIFIED.
+- BAD-D browser tests run: NO.
+- Source code or workflow changed: NO.
+
+Why this is the next tool:
+- Playwright Test provides repeatable end-to-end regression tests across Chromium, Firefox, and WebKit, with isolated browser contexts, auto-waiting assertions, and trace/report tooling.
+- Playwright MCP gives an AI agent structured browser control using accessibility snapshots. This is useful for exploratory testing and for an agent to inspect and operate the public prototype.
+- These are complementary: the MCP server is the agent's browser-control interface; Playwright Test is the repeatable test runner and evidence generator.
+- TinyFish remains useful for external web research and one-off browser workflows; it is not a replacement for a committed regression suite.
+
+Claude Code setup command from official Playwright documentation:
+`claude mcp add playwright npx @playwright/mcp@latest`
+
+Prerequisites:
+- Node.js 20 or newer.
+- Claude Code CLI.
+- The MCP server is available in the next Claude Code session after setup; browser binaries download on first use.
+
+For repository regression tests, official Playwright setup is:
+`npm init playwright@latest`
+This should be run only after inspecting the target repository structure and existing package scripts. Do not initialize a second test framework or overwrite existing configuration.
+
+Official references:
+- https://playwright.dev/docs/getting-started-mcp
+- https://playwright.dev/mcp/clients/claude-code
+- https://playwright.dev/docs/intro
+- https://github.com/microsoft/playwright-mcp
+
+Recommended first validation:
+1. Add the MCP server in Claude Code.
+2. Run a harmless test against the official Playwright TodoMVC demo to confirm the MCP browser starts and can navigate/interact.
+3. Separately inspect the public BAD-D lab repository structure before adding Playwright Test.
+4. Create a small smoke suite for load, main navigation, audio-context user-gesture startup, core controls, and console errors.
+5. Save test output/traces and link the evidence in GitHub/Notion.
+
+Safety boundary:
+- Do not target the private production repo.
+- Do not install dependencies, edit test configuration, add GitHub Actions, or deploy without a separately approved public-lab change.
+- Do not claim Playwright is installed or tested until the user-side Claude Code session confirms it.
