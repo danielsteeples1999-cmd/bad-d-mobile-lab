@@ -64,3 +64,21 @@ Next action: use Context7 when implementing or reviewing browser APIs, audio lib
 
 - Playwright MCP remains the best next engineering capability for repeatable browser regression testing. It is not installed or verified in this ChatGPT session; likely setup is in the development environment.
 - Searching for easy-install code-quality/security integrations next. Prefer a low-friction connector that can inspect a repository without requiring a paid hosted deployment. No candidate is approved or installed by this note.
+
+
+## Next candidate evaluated: PostHog
+
+Status: AVAILABLE in the ChatGPT connector directory; NOT YET CONNECTED or integrated into BAD-D.
+
+Why it ranks next:
+- One connection can expose product analytics, feature flags, error tracking, logs, surveys, and session replay context to the assistant.
+- Particularly useful to BAD-D for finding real user-facing failures, understanding which controls/features are used, and eventually rolling back problematic features with flags.
+- Official PostHog search result reports 100,000 free exception events/month for Error Tracking. Usage limits and current pricing must be rechecked in the account before enabling collection or paid usage.
+- Connector alone does not instrument BAD-D. The application still needs a PostHog SDK/configuration and explicit event/privacy design. Do not collect audio, raw recordings, personal data, or sensitive session content by default.
+- Recommendation: connect the ChatGPT PostHog connector first; then assess whether to add minimal error-only instrumentation to a public lab build. Keep replay and broad analytics off until reviewed.
+
+Official references:
+- https://posthog.com/error-tracking/pricing
+- https://posthog.com/faq
+
+Decision: PostHog is the easiest useful next connector found in the current directory. It is an observability/feedback layer, not a substitute for Playwright, static security scanning, or source-control evidence.
