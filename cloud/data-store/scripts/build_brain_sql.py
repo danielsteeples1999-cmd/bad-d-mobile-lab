@@ -41,7 +41,7 @@ def main():
                 L.append(f"INSERT OR IGNORE INTO asset_tags(asset_id,kind,tag) VALUES ({q(aid)},{q(kind)},{q(t)});")
     for title, song in data['songs'].items():
         sk = skey(title)
-        L.append(f"INSERT OR REPLACE INTO songs(song_key,suno_song_id,world) VALUES ({q(sk)},NULL,{q(json.dumps(song['world']))});")
+        L.append(f"INSERT OR REPLACE INTO lyric_songs(song_key,suno_song_id,world) VALUES ({q(sk)},NULL,{q(json.dumps(song['world']))});")
         for i, ln in enumerate(song['lines'], 1):
             lid = f'{sk}-{i:02d}'
             L.append(f"INSERT OR REPLACE INTO lyric_lines(line_id,song_key,ordinal,section,text,key_subject) VALUES "

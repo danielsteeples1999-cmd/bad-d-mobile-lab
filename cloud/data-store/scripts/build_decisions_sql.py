@@ -2,7 +2,18 @@
 """Turn saved ArtifactData "decisions" documents (JSON files from ArtifactData out_dir) into an idempotent SQL file
 for the D1 database bad-d-decisions.  Usage: build_decisions_sql.py out.sql <dir-with-json> [...]
 Re-running is safe: documents already imported are skipped (INSERT OR IGNORE on doc_id / (doc_id, idx))."""
-import json, sys, glob, os
+import json, sys, glob, os, hashlib, re
+
+# Daniel's rule: no song names leave the phone in clear. Every string under these keys is replaced by
+# "h:" + sha256(exact string)[:8] before anything is written (data, ctx and extra fields).
+NAME_KEYS = {"song", "name", "fromName", "toName", "title", "file", "fileName", "track", "trackName", "first", "tracks", "songs"}
+AUDIO = re.compile(r"\.(mp3|wav|m4a|aac|flac|ogg|aiff?|opus|webm)\b", re.I)  # any value naming an audio file, under any key
+
+def scrub(v, key=None):
+    if isinstance(v, dict): return {k: scrub(x, k) for k, x in v.items()}
+    if isinstance(v, list): return [scrub(x, key) for x in v]
+    if isinstance(v, str) and (key in NAME_KEYS or AUDIO.search(v)): return "h:" + hashlib.sha256(v.encode()).hexdigest()[:8]
+    return v
 
 def q(v):
     if v is None: return 'NULL'
@@ -27,6 +38,7 @@ def main():
                     f"{q(d['sentAt'])},{len(rows)});\n")
             n_docs += 1
             for i, r in enumerate(rows):
+                r = scrub(r)
                 extra = {k: v for k, v in r.items() if k not in ('ctx', 'data', 'kind', 'session', 't', 'type')}
                 o.write(f"INSERT OR IGNORE INTO log_rows(doc_id,idx,session_id,build,t,kind,type,data_json,ctx_json,extra_json) VALUES "
                         f"({q(doc_id)},{i},{q(r.get('session') or d['session'])},{q(d.get('build'))},{q(r.get('t'))},{q(r.get('kind'))},"

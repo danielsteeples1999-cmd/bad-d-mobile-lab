@@ -8,6 +8,12 @@ local SQLite copy (D1 runs SQLite) with the real data. Two existing, empty D1 da
 | `bad-d-decisions` | A read-only analysis **copy** of the app's decision log (ArtifactData collection `decisions`) | The artifact store can no longer sort or filter the log; the daily check downloads everything each time. Here one SQL query answers "every mix that ran under 80 % of its plan". |
 | `bad-d-music-brain` | The visual asset register (images, rights, QA) and the living lyric-to-image ranking index | So VIDEO MODE and future tools can ask "best images for this lyric line" with an answer that is re-scored whenever images or songs are added. Notion's Music Video Brain stays the human-readable record. |
 
+## 22 Dec fixes after the builder's review (commit after 43e7f04)
+- The two databases were NOT empty (the old Cloudflare connector reported 0 tables; the builder has live data in both). Load only after checking the live layout.
+- `songs` renamed to `lyric_songs`, with a `file_hash` column to link to the builder's songs/mixes tables. Tested against a pre-existing `songs` table with other columns: loads cleanly, no foreign-key problems.
+- `build_decisions_sql.py` now hashes every song file name ("h:" + sha256[:8]) under name keys AND any value naming an audio file, anywhere in data/ctx (e.g. set track lists). Tested on 1,915 documents / 5,656 rows: 0 audio names left; queries still work.
+- The builder's points stand: the live `mixes` table may make the raw copy unnecessary; one full load is ~58k of 100k daily writes; everything waits for Daniel's billing YES. Lyrics stay with the verifier.
+
 ## Files
 - `decisions/migrations/0001_decisions_copy.sql`: tables `log_docs`, `log_rows`; views `v_sessions`, `v_transitions`, `v_loudness`.
 - `brain/migrations/0001_music_brain.sql`: tables `assets`, `asset_tags`, `songs`, `lyric_lines`, `line_tags`, `rubric`, `line_scores`; view `v_line_status`.

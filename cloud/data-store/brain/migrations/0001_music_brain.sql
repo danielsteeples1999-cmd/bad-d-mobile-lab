@@ -22,14 +22,15 @@ CREATE TABLE IF NOT EXISTS asset_tags (
   tag  TEXT NOT NULL,
   PRIMARY KEY (asset_id, kind, tag)
 );
-CREATE TABLE IF NOT EXISTS songs (
+CREATE TABLE IF NOT EXISTS lyric_songs (  -- renamed from songs: the live database already has a different songs table
   song_key TEXT PRIMARY KEY,            -- sha256(lowercase title)[:8]
+  file_hash TEXT,                       -- link to the builder's songs/mixes tables (their file-name hash); filled by the loader
   suno_song_id TEXT,
   world TEXT NOT NULL                   -- JSON array of mood worlds
 );
 CREATE TABLE IF NOT EXISTS lyric_lines (
   line_id TEXT PRIMARY KEY,             -- song_key + '-' + ordinal
-  song_key TEXT NOT NULL REFERENCES songs(song_key),
+  song_key TEXT NOT NULL REFERENCES lyric_songs(song_key),
   ordinal INTEGER NOT NULL,
   section TEXT NOT NULL,
   text TEXT NOT NULL,
