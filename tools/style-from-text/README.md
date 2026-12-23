@@ -1,0 +1,42 @@
+# Style system from Daniel's own Suno style text (verifier, 23 Dec 2026)
+
+Daniel: "Build the style system from my Suno text". **For the main builder to review; nothing here changes the app.**
+
+## Why
+Today's style system, measured from his phone log:
+- The app picks one of 6 labels. On 21 songs it only ever answered gothic, alt-pop or R&B.
+- The margin between its best and second label has a median of 0.03.
+- Its three answers for the same song agree on 0 of 21.
+- All 211 style journeys it built had every one of their 5 stage plans empty.
+
+His own Suno style text, for the 299 distinct texts in his library, has a median of 88 words and 16 descriptors per song.
+
+## Files
+| file | what it does |
+|---|---|
+| `style_from_text.js` | `readStyle(style, negativeStyle)` returns tags in 7 facets (genre, mood, vocal, instrument, rhythm, structure, production), with the words behind each tag. It also gives the BPM and key when the text names them, the negative style as `not` tags, and `similarity(a, b)`. Pure, no network; runs in the browser (`window.BADD_STYLE_TEXT`) and in Node |
+| `style_journey.js` | `planJourney2(songs)`: warm-up, build, peak and cool-down, each stage with a real plan and every song with a logged reason. `nowShowing()` returns the line Daniel's "mystery button" could show while a set plays, e.g. `BUILD · alternative / experimental · aggressive, dark` |
+| `validate_style.js`, `test_journey.js` | the proofs below. They need private files kept in the verifier's scratchpad: his library texts, which song is which, and the detector readings |
+
+## Proof on his real songs (hypotheses fixed before running; 5000-shuffle tests; 21 songs, 3 near-copies of one song removed)
+Readings come from the detectors proven on 23 Dec (see `tools/detector-fixes/`).
+| claim | result |
+|---|---|
+| Text says 808 / sub bass / big low end, so the song has more measured sub-bass | **yes**, p = 0.005 |
+| Text says aggressive / metal / punk / industrial / distorted / gritty, so the song is measured harsher | **yes**, p = 0.009 |
+| Songs described alike also sound alike (12 proven detectors, 210 pairs) | **yes**, rank correlation 0.34, p = 0.002 |
+| Acoustic / folk means less sub-bass; rap means more sibilance; the energy, density and club scales match the sound | **no**. Not used for steering |
+| Journey version 1: its order is smoother than random | **FAILED** (48.5 % of random orders were as smooth) |
+| Journey version 2: its order is smoother than random | 5.7 % of random orders were as smooth: borderline, not yet under 5 % |
+| Must-fail check: a version 2 plan built from SHUFFLED texts | loses the advantage (0.01 vs 0.33), as it must |
+| Measured heaviness follows the night's shape | warm-up -0.46, build 0.38, peak 0.53, cool-down -1.50 |
+
+**Honest limit:** version 2 was written after version 1 failed on these same 21 songs. It must be confirmed on songs it has not seen before it steers anything.
+
+The reader understands a median of 51 % of the meaningful words in a text (10th percentile 35 %, 90th 68 %). That covers every genre, mood, instrument, rhythm and BPM word it was given. The rest is fine detail.
+
+## How it would plug in (builder's call)
+1. On the phone, match each song file to its Suno text: by Suno id when the file name carries one, else by length and title. The texts stay on his phone and are never put in the repo.
+2. `readStyle` once per song, saved next to the analysis.
+3. The journey uses `planJourney2`. Its log rows replace today's empty `style_journey_built` plans.
+4. The 6 old labels and their STYLE RIGHT?/WRONG buttons can stay as a check: their answers can now be compared with his own words.
