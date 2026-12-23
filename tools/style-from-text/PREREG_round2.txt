@@ -1,0 +1,15 @@
+2026-12-23T15:36:55Z
+ced31e65f08acfddb6452486bab019e1c881a0e29bb6ed124975837da23cbcd2  style_from_text.js
+e7932cd4f544d77a912448fdeb7da47db450cf0940bae10646da669338974633  style_journey.js
+5d18266de17c3501181510d2d0ef7ea8ac841b8eca6bf50e55b05ad1c631361e  validate_style.js
+9639e4a92660919e10c00920c561cee743b4b06f331cfef0f4a7cd39e479a7cf  test_journey2.js
+67a0f493ce809f3b5d559eb684b46fc2cb3cb3e933871fa1c269307c3e780241  select_round2.js
+60de3d482fa6d34adb2df69cf0a61b6dadb20448658e58a3914a169a356eaec0  round2_pick.json
+Round 2 held-out, fixed before fetching: the songs in round2_pick.json (chosen from text only), same unchanged tests, same pass rules as round 1. A song that would cost a download credit is skipped, never bought.
+--- ROUND 2b (written before fetching any 2b song) ---
+Of round 2's text-only pick, 2 of the first 7 were free; 5 needed a download credit and were skipped (rule: never buy). Daniel's lighter songs are mostly
+not downloaded yet, so a balanced round cannot be free. Round 2b = free (already downloaded) songs only, one per family, chosen by reading the
+style text only (genre spread: industrial hip-hop, trap/EDM, noise-house, minimal trap, nu-metal, phonk, operatic trap, alt fusion, progressive,
+drift phonk FX, trap-phonk, cinematic journey, Memphis phonk), plus page-1 leftovers. Known weakness fixed in advance: still mostly heavy songs.
+ids: 43ece993 cc7dc1e7 90f9a650 ab0df825 0def3f5f a88f331a 6119a6b8 fda7059a 766510b4 11a3c824 46cbd26c a8aa551c d2270771 895167c7 ce0fef53 3ac64ba7 c1fe92a9 1e157dd6
+Same frozen code (hashes above) and the same pass rules.

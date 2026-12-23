@@ -61,3 +61,23 @@ All 42 songs together. This is exploratory, because half of them were used to bu
 - J3 follows the night's shape: warm-up -0.66, build 0.38, peak 0.69, cool-down -1.49.
 
 **Verdict:** the low-end and harsh readings from his words are confirmed on new songs. The journey's shape (J3) and its must-fail check (J2) are confirmed. "Smoother than random" and "alike in words means alike in sound" point the right way on new songs, but on 21 songs they fell just short of the bar set in advance. More songs, or a real night's log, will settle those two.
+
+## Round 2 (23 Dec, later): 16 more unseen songs, chosen from their text alone
+The code was still frozen (the hashes were checked again before the run). `select_round2.js` picked songs for balance and variety from the text alone.
+Most of Daniel's lighter songs (acoustic, folk, R&B) have never been downloaded, so they would each cost a download credit. Those were skipped, never
+bought (5 of the first 7 picks). Round 2 was therefore filled with free, varied songs, one per family, and it is still mostly heavy: 11 of 16 songs
+carry the low-end words and 11 of 16 carry the harsh words. `PREREG_round2.txt` records this before any fetch.
+
+| | round 2 alone (16) | **all unseen songs (37: round 1 + round 2)** | all 58 (exploratory) |
+|---|---|---|---|
+| H1 low-end words mean more sub-bass | p = 0.457 | **PASS** p = 0.030 | p = 0.001 |
+| H2 harsh words mean harsher | p = 0.247 | **PASS** p = 0.009 | p < 0.001 |
+| H9 described alike means sound alike | p = 0.121 | **PASS** p = 0.026 (r 0.21) | p = 0.003 |
+| J1 smoother than 95 % of random orders | 90.6 % | **NOT MET**: 91.8 % | 100 % |
+| J2 must-fail (shuffled words lose the advantage) | PASS | **PASS** | PASS |
+| J3 the peak heavier than warm-up and cool-down | FAIL (peak -0.20, warm-up 0.30) | **PASS** (-0.59 / 0.39 / 0.25 / -0.75) | PASS |
+
+**What this says**
+- **Confirmed on 37 songs it never saw:** the low-end and harsh readings of his words, whole-profile similarity, the journey's shape and its must-fail check.
+- **Not confirmed:** the journey order is smoother than random on 92 % of comparisons, not the 95 % bar set in advance. The gain on new songs (0.20) is less than half of what it was on the songs it was built on (0.48), so part of that gain was fitted to the build songs.
+- **Among heavy songs only (round 2), the words barely separate how much sub-bass a song has.** When almost every text says 808, the words cannot rank the songs. Lighter songs are what this evidence is missing.
