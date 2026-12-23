@@ -40,3 +40,24 @@ The reader understands a median of 51 % of the meaningful words in a text (10th 
 2. `readStyle` once per song, saved next to the analysis.
 3. The journey uses `planJourney2`. Its log rows replace today's empty `style_journey_built` plans.
 4. The 6 old labels and their STYLE RIGHT?/WRONG buttons can stay as a check: their answers can now be compared with his own words.
+
+## Held-out confirmation (23 Dec, later)
+The code was frozen first: its SHA-256 fingerprints and the pass rules were written down before any new song was fetched. Then the same
+tests were run, unchanged, on 21 songs they had never seen.
+| pre-registered rule | 21 new songs | one song per family (19) |
+|---|---|---|
+| H1 low-end words mean more measured sub-bass, p < 0.05 | **PASS** p = 0.022 | p = 0.013 |
+| H2 harsh words mean measured harsher, p < 0.05 | **PASS** p = 0.003 | p = 0.007 |
+| H9 described alike means sound alike, p < 0.05 | **MISSED** p = 0.070 (r 0.24) | p = 0.041 |
+| J1 journey smoother than 95 % of random orders | **MISSED by a hair**: 94.9 % | 90.7 % |
+| J2 must-fail: plans from shuffled words lose the advantage | **PASS** (-0.01 vs 0.31) | PASS |
+| J3 the peak is heavier than warm-up and cool-down | **PASS** (warm-up -1.29, build 0.58, peak 0.42, cool-down -0.62) | PASS |
+
+All 42 songs together. This is exploratory, because half of them were used to build version 2:
+- H1 and H2 both p < 0.001.
+- H9: r 0.28, p = 0.001.
+- J1: none of 2,000 random orders was as smooth.
+- J2: plans from shuffled words had no advantage (-0.01 vs 0.48).
+- J3 follows the night's shape: warm-up -0.66, build 0.38, peak 0.69, cool-down -1.49.
+
+**Verdict:** the low-end and harsh readings from his words are confirmed on new songs. The journey's shape (J3) and its must-fail check (J2) are confirmed. "Smoother than random" and "alike in words means alike in sound" point the right way on new songs, but on 21 songs they fell just short of the bar set in advance. More songs, or a real night's log, will settle those two.

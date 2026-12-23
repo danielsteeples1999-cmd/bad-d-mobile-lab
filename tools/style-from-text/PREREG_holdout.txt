@@ -1,0 +1,6 @@
+2026-12-23T15:25:31Z
+ced31e65f08acfddb6452486bab019e1c881a0e29bb6ed124975837da23cbcd2  style_from_text.js
+e7932cd4f544d77a912448fdeb7da47db450cf0940bae10646da669338974633  style_journey.js
+5d18266de17c3501181510d2d0ef7ea8ac841b8eca6bf50e55b05ad1c631361e  validate_style.js
+9639e4a92660919e10c00920c561cee743b4b06f331cfef0f4a7cd39e479a7cf  test_journey2.js
+Held-out test, fixed before fetching: 21 new songs (h01-h21), same tests unchanged. PASS needs: H1 p<0.05, H2 p<0.05, H9 p<0.05; J1 planned smoother than >=95% of random orders; J2 shuffled-word plans lose the advantage; J3 peak heavier than warm-up and cool-down.
