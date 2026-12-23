@@ -1,0 +1,85 @@
+--- a/tools/release/a56_det.js
++++ b/tools/release/a56_det.js
+@@ -63,7 +63,18 @@
+       D.meter = detOut('RHY-07', meter, 'beats per bar', conf, 1, full, why); D.meter.c3 = +c3.toFixed(2); D.meter.c4 = +c4.toFixed(2); D.meter.steady = +steady.toFixed(2); D.meter.beatSec = P ? +P.toFixed(4) : null; }
+     // RHY-13 tempo change events: the beat period in 8 s windows every 4 s; a change of 4 % or more that holds for the next window too
+     { const win = Math.round(8 / dt), step = Math.round(4 / dt), loc = []; for (let i = 0; i + win <= f.length; i += step) { const P = detPeriod(f, dt, i, i + win); loc.push({ t: +(i * dt).toFixed(1), bpm: P ? 60 / P : null }); }
+-      const ev = []; for (let i = 1; i + 1 < loc.length; i++) { const a = loc[i - 1].bpm, b = loc[i].bpm, c = loc[i + 1].bpm; if (!a || !b || !c) continue; if (Math.abs(b - a) / a >= 0.04 && Math.abs(c - b) / b < 0.03 && !ev.some(e => Math.abs(e.t - loc[i].t) < 8)) ev.push({ t: +(loc[i].t + 4).toFixed(1), from: +a.toFixed(1), to: +b.toFixed(1) }); }
++      /* FIX-TEMPO (verifier, 23 Dec): one 8 s window read at double, half or 3:2 the speed counted as a change (4-9 "changes" in songs
++         Suno reads as steady), and a real step was missed because the window across the join reads in between. Now every window is
++         folded to the song's own octave (the median window: pack 2 does not get the app's tempo), and a change needs the 3 windows before and the
++         3 windows after (skipping the one across the join) to agree inside themselves (spread under 3 %) and to differ by 4 % or more. */
++      const ref = (() => { const v0 = loc.map(l => l.bpm).filter(Boolean).sort((a, b) => a - b); return v0.length ? v0[Math.floor(v0.length / 2)] : null; })();
++      const fold = b => { if (!b || !ref) return b; let best = b, bd = 9; for (const m of [0.5, 2 / 3, 0.75, 1, 4 / 3, 1.5, 2]) { const x = b * m, d = Math.abs(Math.log(x / ref)); if (d < bd) { bd = d; best = x; } } return Math.abs(Math.log(best / ref)) < Math.log(1.25) ? best : null; };
++      const fb = loc.map(l => fold(l.bpm)), med = a => { const x = a.slice().sort((p, q) => p - q); return x[Math.floor(x.length / 2)]; }, ev = [];
++      for (let i = 3; i + 4 <= fb.length; i++) { const A = fb.slice(i - 3, i), B = fb.slice(i + 1, i + 4); if (A.some(x => !x) || B.some(x => !x)) continue;
++        const ma = med(A), mb = med(B), sa = (Math.max(...A) - Math.min(...A)) / ma, sb = (Math.max(...B) - Math.min(...B)) / mb, dd = Math.abs(mb - ma) / ma;
++        if (dd >= 0.04 && sa < 0.03 && sb < 0.03) { const t = +(loc[i].t + 4).toFixed(1), near = ev.find(e => Math.abs(e.t - t) < 12);
++          if (!near) ev.push({ t, from: +ma.toFixed(1), to: +mb.toFixed(1), dd }); else if (dd > near.dd) Object.assign(near, { t, from: +ma.toFixed(1), to: +mb.toFixed(1), dd }); } }
++      ev.forEach(e => delete e.dd);
+       D.tempoChanges = detOut('RHY-13', ev.length, 'count', loc.length >= 3 ? 0.6 : 0.2, 1, full, ev.length ? ev.map(e => e.from + ' to ' + e.to + ' BPM near ' + e.t + ' s').join('; ') : null); D.tempoChanges.events = ev; }
+     // AI-05 seams: 1 s windows in 16 log bands; a jump of the colour far bigger than the song's usual change between seconds
+     { const B = 16, edges = Array.from({ length: B + 1 }, (_, i) => 60 * Math.pow(16000 / 60, i / B)), sec = [];
+--- a/tools/release/a57_det.js
++++ b/tools/release/a57_det.js
+@@ -60,7 +60,22 @@
+       const share = med ? gaps.filter(x => Math.abs(x - med) <= 0.25).length / gaps.length : 0; let v = null, why = null;
+       if (!P) why = 'no tempo for this song yet'; else if (s.length < 4 || share < 0.6) why = 'no regular snare or clap';
+       else if (Math.abs(med - 4) <= 0.3) { v = 'half'; why = 'snare every 4 beats: half-time feel (feels half as fast as the BPM says)'; } else if (Math.abs(med - 2) <= 0.3) v = 'normal'; else if (Math.abs(med - 1) <= 0.2) why = 'snare-band hits on every beat (claps, or not drums): no backbeat to read'; else why = 'snare every ' + med.toFixed(1) + ' beats: not a usual pattern';
+-      D.halfTime = detOut('RHY-12', v, 'feel', v ? 0.5 * share : 0, 1, full, why); D.halfTime.snareGapBeats = med == null ? null : +med.toFixed(2); D.halfTime.beatFrom = beatFrom; D.halfTime.appBpm = appBpm; D.halfTime.ownBpm = ownBpm; }
++      /* FIX-BACKBEAT (verifier, 23 Dec): on real mixes voices and guitars put about one snare-band hit on every beat, so the usual gap
++         came out under one beat and no backbeat was ever read (0 of 40 songs on Daniel's phone). When the gap rule finds nothing, count
++         WHERE the snare-band hits fall in the bar instead: the kicks mark beat 1; a backbeat puts 60 % or more of the on-grid snare hits
++         on beats 2 and 4 (an even spread would put 50 % there); half-time puts 40 % or more on beat 3, at least twice any other beat. */
++      let byBar = null;
++      const Kh = typeof bands !== 'undefined' ? bands.kick[1] : ((X && X.hits && X.hits.kick) || []); /* before and after A58's step split */
++      if (v == null && P && s.length >= 8 && Kh.length >= 8) { const K = Kh, KS = K.concat(s);
++        let ph = 0, bestN = -1; for (let c = 0; c < 32; c++) { const o = c * P / 32; let m = 0; KS.forEach(t => { const q = (t - o) / P; if (Math.abs(q - Math.round(q)) <= 0.12) m++; }); if (m > bestN) { bestN = m; ph = o; } }
++        const res = (a) => { const c = [0, 0, 0, 0]; let tot = 0; a.forEach(t => { const q = (t - ph) / P, r = Math.round(q); if (Math.abs(q - r) <= 0.12) { c[((r % 4) + 4) % 4]++; tot++; } }); return { c, tot }; };
++        const ck = res(K), cs = res(s); let r0 = 0; for (let r = 1; r < 4; r++) if (ck.c[r] > ck.c[r0]) r0 = r;
++        const kickMean = ck.tot / 4, at = r => cs.c[(r0 + r) % 4];
++        if (cs.tot >= 8 && ck.c[r0] >= 1.3 * kickMean) { const back = (at(1) + at(3)) / cs.tot, three = at(2) / cs.tot;
++          byBar = { back: +back.toFixed(2), three: +three.toFixed(2), onGrid: cs.tot };
++          if (back >= 0.6) { v = 'normal'; why = 'snare-band hits fall on beats 2 and 4 (' + Math.round(100 * back) + ' %): a backbeat'; }
++          else if (three >= 0.4 && at(2) >= 2 * Math.max(at(0), at(1), at(3))) { v = 'half'; why = 'snare-band hits fall on beat 3 (' + Math.round(100 * three) + ' %): half-time feel'; } } }
++      D.halfTime = detOut('RHY-12', v, 'feel', v ? 0.5 * (byBar ? Math.max(byBar.back, byBar.three) : share) : 0, 1, full, why); D.halfTime.byBar = byBar ? byBar.back + '/' + byBar.three : null; D.halfTime.snareGapBeats = med == null ? null : +med.toFixed(2); D.halfTime.beatFrom = beatFrom; D.halfTime.appBpm = appBpm; D.halfTime.ownBpm = ownBpm; }
+     }
+     if (all || part === 'rhythm') {
+     // RHY-08 swing: the strongest note between two beats, as a share of the beat (median over the song). Only on a clear grid: 80 % of
+@@ -80,13 +95,19 @@
+       for (let i = 0; i + win <= f.length; i += step) { tried++; const Q = detPeriod(f, dt, i, i + win); if (Q && detSteady(f, dt, i, i + win, Q) >= 1.5) pts.push([(i + win / 2) * dt, 60 / Q]); }
+       const fit = ps => { let sx = 0, sy = 0, sxx = 0, sxy = 0, syy = 0; const m = ps.length; ps.forEach(([x, y]) => { sx += x; sy += y; sxx += x * x; sxy += x * y; syy += y * y; });
+         const den = m * sxx - sx * sx, sl = den ? (m * sxy - sx * sy) / den : 0, b0 = (sy - sl * sx) / m; let sse = 0; ps.forEach(([x, y]) => { sse += (y - b0 - sl * x) ** 2; }); const vy = m * syy - sy * sy;
+-        return { sl, sse, sxx: sxx - sx * sx / m, r2: vy > 1e-9 && den ? (m * sxy - sx * sy) ** 2 / (den * vy) : 0 }; };
++        return { sl, b0, sse, sxx: sxx - sx * sx / m, r2: vy > 1e-9 && den ? (m * sxy - sx * sy) ** 2 / (den * vy) : 0 }; };
+       let v = null, why = null, r2 = 0, kind = null; if (pts.length < 5) why = tried < 5 ? 'song too short for a tempo line (needs about 24 s)' : 'no steady beat for a tempo line';
+       else { const med = pts.map(p => p[1]).sort((a, b) => a - b)[Math.floor(pts.length / 2)]; pts.forEach(p => { while (p[1] > med * 1.4) p[1] /= 2; while (p[1] < med / 1.4) p[1] *= 2; });
+         const line = fit(pts); r2 = line.r2; let sl = line.sl; kind = 'slide';
+         let best = null; for (let k = 2; k <= pts.length - 2; k++) { const A = pts.slice(0, k), B = pts.slice(k), ma = A.reduce((s, p) => s + p[1], 0) / A.length, mb = B.reduce((s, p) => s + p[1], 0) / B.length;
+-          if (Math.abs(mb - ma) / ma < 0.03) continue; const fa = fit(A), fb = fit(B), sse = fa.sse + fb.sse; if (!best || sse < best.sse) best = { sse, fa, fb }; }
+-        if (best && best.sse < line.sse / 2) { kind = 'step'; const w = best.fa.sxx + best.fb.sxx; sl = w > 1e-9 ? (best.fa.sl * best.fa.sxx + best.fb.sl * best.fb.sxx) / w : 0; } // a step: the slide inside each side
++          if (Math.abs(mb - ma) / ma < 0.03) continue; const fa = fit(A), fb = fit(B), sse = fa.sse + fb.sse; if (!best || sse < best.sse) best = { sse, fa, fb, xk: (A[A.length - 1][0] + B[0][0]) / 2 }; }
++        /* FIX-DRIFT (verifier, 23 Dec): a two-line fit beats one line on any smooth curve, so a gradual 114 -> 127 BPM rise was called a
++           step and its slide dropped. A step now needs the two lines to jump 3 % or more where they meet. The line itself is a median of
++           pair slopes (Theil-Sen): one window read at a wrong octave can no longer flip the sign between a WAV and its MP3. */
++        { const sl2 = []; for (let a = 0; a < pts.length; a++) for (let b = a + 1; b < pts.length; b++) if (pts[b][0] - pts[a][0] > 1e-6) sl2.push((pts[b][1] - pts[a][1]) / (pts[b][0] - pts[a][0]));
++          sl2.sort((x, y) => x - y); if (sl2.length) sl = sl2[Math.floor(sl2.length / 2)]; }
++        if (best) { const xk = best.xk, ya = best.fa.b0 + best.fa.sl * xk, yb = best.fb.b0 + best.fb.sl * xk; best.jump = Math.abs(yb - ya) / Math.max(1e-9, ya); }
++        if (best && best.sse < line.sse / 2 && best.jump >= 0.03) { kind = 'step'; const w = best.fa.sxx + best.fb.sxx; sl = w > 1e-9 ? (best.fa.sl * best.fa.sxx + best.fb.sl * best.fb.sxx) / w : 0; } // a step: the slide inside each side
+         v = +(sl * 60).toFixed(1); if (Math.abs(v) >= 1) why = 'the tempo slides ' + v + ' BPM a minute: a long blend will slip'; else if (kind === 'step') why = 'the tempo changes in a step (see tempo changes), with no slide'; }
+       D.drift = detOut('RHY-06', v, 'BPM per minute', v == null ? 0 : Math.min(0.8, 0.3 + 0.5 * (kind === 'step' ? 0.6 : r2)), pts.length / Math.max(1, tried), full, why); D.drift.r2 = +r2.toFixed(2); D.drift.windows = pts.length; D.drift.kind = kind; }
+     }
+@@ -102,8 +123,11 @@
+         for (let u = 0; u < T.length; u += Math.max(1, Math.floor(T.length / 60))) { const b = ch[T[u]]; let d = 0; for (let j = 0; j < 12; j++) d += a[j] * b[j]; ss.push(d); } ss.sort((x, y) => x - y); sims.push(ss[Math.floor(ss.length / 2)]); }
+       const sameAll = sims.length ? sims.sort((x, y) => x - y)[Math.floor(sims.length / 2)] : 0;
+       if (tonal < 24) why = 'no clear notes to compare'; else if (sameAll >= 0.9) why = 'the notes hardly change (a drone or one chord): nothing to compare'; else { for (let L = MINL; L < F; L++) { let run = 0;
+-          for (let i = 0; i + L <= F; i++) { const a = ch[i], b = i + L < F ? ch[i + L] : null; let ok = false; if (a && b) { let d = 0; for (let j = 0; j < 12; j++) d += a[j] * b[j]; ok = d >= 0.9; }
+-            if (ok) run++; else { if (run >= MINL) for (let k = i - run; k < i; k++) { rep[k] = 1; rep[k + L] = 1; } run = 0; } } }
++          for (let i = 0; i + L <= F; i++) { const a = ch[i], b = i + L < F ? ch[i + L] : null; if (!a && !b) continue; /* FIX-REP2: two note-less frames (drums, breaths) neither match nor break a repeat; in hip hop 70-85 % of frames have no clear notes */ let ok = false; if (a && b) { let d = 0; for (let j = 0; j < 12; j++) d += a[j] * b[j]; ok = d >= 0.9; }
++            if (ok) run++; else { if (run >= MINL) for (let k = i - run; k < i; k++) { rep[k] = 1; rep[k + L] = 1; } run = 0; } }
++          /* FIX-REP (verifier, 23 Dec): a matching stretch that reaches the end of the song was dropped, so a song made of one part
++             played four times read 0 % */
++          if (run >= MINL) { const e = F - L; for (let k = e - run; k < e; k++) { rep[k] = 1; if (k + L < F) rep[k + L] = 1; } } }
+         let r = 0; for (let i = 0; i < F; i++) if (rep[i] && ch[i]) r++; v = Math.round(100 * r / tonal); if (v >= 60) why = 'very repetitive: most of the notes come back (loops, choruses)'; }
+       D.repetition = detOut('STR-08', v, '% repeated', v == null ? 0 : 0.6, tonal / Math.max(1, F), full, why); D.repetition.sameAll = +sameAll.toFixed(2); }
+     // QUA-07 sibilance: in 46 ms frames, the 5-9 kHz level (per octave); its loudest 5 % over the song's average middle octaves
