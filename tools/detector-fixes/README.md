@@ -6,7 +6,7 @@ Daniel asked for every detector to be confirmed on real music, then for fixes to
 ## What is here
 | file | what it is |
 |---|---|
-| `detector_fixes_23dec.patch` | changes to `tools/release/a56_det.js` and `a57_det.js` on `claude/prototype-all-001` (applies cleanly to 78ae33cb) |
+| `detector_fixes_23dec.patch` | changes to `tools/release/a56_det.js` and `a57_det.js` on `claude/prototype-all-001` (applies cleanly to 5a3b3cff) |
 | `run_det.cjs` | runs the app's own detector code (packs 1-6, built the way `tools/detectors/score.cjs` builds it) on any real audio file |
 | `make_variants.py` | makes 27 copies of a song, each with ONE known change (6 dB of mud, a hi-hat, +25 cents, a 12 % tempo step, a fade ...) |
 | `evaluate.py` | scores every detector against those known changes and against Suno's own analysis (tempo, meter, sections) |
